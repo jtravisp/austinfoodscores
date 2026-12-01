@@ -1,6 +1,8 @@
-# The public site: one CloudFront distribution, two origins.
-#   /*      -> private S3 bucket (static map), read via Origin Access Control
-#   /api/*  -> API Gateway (read API), cached at the edge per query string
+# The public site: one CloudFront distribution, two private S3 origins, both
+# read via Origin Access Control.
+#   /*      -> site bucket: the static map (deployed by scripts/deploy_site.py)
+#   /api/*  -> data bucket: the read API as static JSON, rewritten after every
+#              weekly load by the publish Lambda (see the ingest module)
 # Page and API share one origin, so the browser never makes a CORS request.
 # Modeled on ../armybandncoer/infra/prod/site.tf.
 
@@ -18,7 +20,6 @@ data "aws_caller_identity" "current" {}
 
 locals {
   custom_domain = var.domain != null
-  api_host      = trimprefix(var.api_endpoint, "https://")
 }
 
 # --- site bucket ---------------------------------------------------------------------
@@ -96,6 +97,63 @@ resource "aws_s3_bucket_policy" "site" {
   depends_on = [aws_s3_bucket_public_access_block.site]
 }
 
+# --- data bucket (/api/*) ------------------------------------------------------------
+#
+# Separate from the site bucket so a site deploy (which deletes keys it doesn't
+# have locally) can never remove API files, and so each writer is scoped to one
+# bucket: CI's web-deploy role to the site, the publish Lambda to this one.
+# Not versioned: every file is regenerated from the database each week.
+
+resource "aws_s3_bucket" "data" {
+  bucket        = "${var.name}-data-${data.aws_caller_identity.current.account_id}"
+  force_destroy = var.force_destroy
+}
+
+resource "aws_s3_bucket_public_access_block" "data" {
+  bucket                  = aws_s3_bucket.data.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
+  bucket = aws_s3_bucket.data.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# Same shape as the site policy, plus ListBucket: without it S3 answers a
+# missing key with 403, and the frontend expects 404 for an unknown establishment.
+resource "aws_s3_bucket_policy" "data" {
+  bucket = aws_s3_bucket.data.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AllowThisDistributionRead"
+        Effect    = "Allow"
+        Principal = { Service = "cloudfront.amazonaws.com" }
+        Action    = ["s3:GetObject", "s3:ListBucket"]
+        Resource  = [aws_s3_bucket.data.arn, "${aws_s3_bucket.data.arn}/*"]
+        Condition = { StringEquals = { "AWS:SourceArn" = aws_cloudfront_distribution.this.arn } }
+      },
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.data.arn, "${aws_s3_bucket.data.arn}/*"]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+    ]
+  })
+  depends_on = [aws_s3_bucket_public_access_block.data]
+}
+
 # --- certificate + DNS (prod only: when var.domain is set) -------------------------------
 
 # Found by name, not remote state: infra/dns created it, and the name never changes.
@@ -153,6 +211,7 @@ resource "aws_route53_record" "alias" {
 
 # --- CloudFront --------------------------------------------------------------------------
 
+# One OAC signs requests to both buckets; each bucket policy decides what it allows.
 resource "aws_cloudfront_origin_access_control" "site" {
   name                              = "${var.name}-site"
   description                       = "Signs CloudFront requests to the site bucket"
@@ -161,41 +220,12 @@ resource "aws_cloudfront_origin_access_control" "site" {
   signing_protocol                  = "sigv4"
 }
 
-# AWS-managed policies, looked up by name (their IDs mean nothing to a reader).
+# AWS-managed policy, looked up by name (its ID means nothing to a reader).
+# Used for both buckets: no query strings, cookies, or headers in the key; TTL
+# follows each object's Cache-Control. The API files carry s-maxage=86400 and
+# the ingest state machine invalidates /api/* after each publish.
 data "aws_cloudfront_cache_policy" "static" {
   name = "Managed-CachingOptimized"
-}
-
-# Our own API cache policy. The managed "UseOriginCacheControlHeaders-QueryStrings"
-# looks right by name but keys on (and so forwards) the Host header, which API
-# Gateway rejects, and on all cookies, which fragments the cache. This one keys on
-# the query string only; TTL follows the API's Cache-Control (max-age=300).
-resource "aws_cloudfront_cache_policy" "api" {
-  name        = "${var.name}-api"
-  comment     = "Read API: cache per query string, honor origin Cache-Control"
-  min_ttl     = 0
-  default_ttl = 0    # no Cache-Control from the origin (errors) -> don't cache
-  max_ttl     = 3600 # cap, whatever the origin says
-
-  parameters_in_cache_key_and_forwarded_to_origin {
-    enable_accept_encoding_gzip   = true
-    enable_accept_encoding_brotli = true
-    headers_config {
-      header_behavior = "none"
-    }
-    cookies_config {
-      cookie_behavior = "none"
-    }
-    query_strings_config {
-      query_string_behavior = "all"
-    }
-  }
-}
-
-# Forward everything except Host: API Gateway routes on its own hostname and
-# rejects requests carrying ours.
-data "aws_cloudfront_origin_request_policy" "api" {
-  name = "Managed-AllViewerExceptHostHeader"
 }
 
 # Security headers + our CSP. The CSP text is shared with `afs serve`, so a
@@ -246,14 +276,9 @@ resource "aws_cloudfront_distribution" "this" {
   }
 
   origin {
-    origin_id   = "api"
-    domain_name = local.api_host
-    custom_origin_config {
-      http_port              = 80
-      https_port             = 443
-      origin_protocol_policy = "https-only"
-      origin_ssl_protocols   = ["TLSv1.2"]
-    }
+    origin_id                = "data"
+    domain_name              = aws_s3_bucket.data.bucket_regional_domain_name
+    origin_access_control_id = aws_cloudfront_origin_access_control.site.id
   }
 
   default_cache_behavior {
@@ -266,21 +291,23 @@ resource "aws_cloudfront_distribution" "this" {
     response_headers_policy_id = aws_cloudfront_response_headers_policy.this.id
   }
 
+  # The path is passed through unchanged, so /api/establishments/123 reads the
+  # object api/establishments/123. CloudFront gzips/brotlis on the fly
+  # (the full map is ~2 MB of JSON, ~250 KB compressed).
   ordered_cache_behavior {
     path_pattern               = "/api/*"
-    target_origin_id           = "api"
+    target_origin_id           = "data"
     viewer_protocol_policy     = "https-only"
     allowed_methods            = ["GET", "HEAD"]
     cached_methods             = ["GET", "HEAD"]
     compress                   = true
-    cache_policy_id            = aws_cloudfront_cache_policy.api.id
-    origin_request_policy_id   = data.aws_cloudfront_origin_request_policy.api.id
+    cache_policy_id            = data.aws_cloudfront_cache_policy.static.id
     response_headers_policy_id = aws_cloudfront_response_headers_policy.this.id
   }
 
-  # No custom_error_response: those apply to every origin and would turn the
-  # API's JSON 404s into HTML pages. The app routes with #hashes, so S3 only
-  # ever needs to serve real files.
+  # No custom_error_response: those apply to every origin and would turn an
+  # unknown establishment's 404 into an HTML page. The app routes with #hashes,
+  # so S3 only ever needs to serve real files.
 
   viewer_certificate {
     cloudfront_default_certificate = !local.custom_domain

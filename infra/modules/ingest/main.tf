@@ -1,5 +1,7 @@
-# Ingest pipeline:
-#   [EventBridge Scheduler, prod] -> fetch Lambda (outside VPC) -> S3 raw/ -> S3 event -> load Lambda (in VPC) -> RDS
+# Ingest pipeline, run by the ingest state machine (state_machines.tf):
+#   wake RDS -> migrate -> fetch Lambda (outside VPC) -> S3 raw/ -> load Lambda (VPC) -> RDS
+#            -> publish Lambda (VPC) -> S3 data bucket -> invalidate CloudFront /api/* -> stop RDS
+# The database only runs during this (~15 minutes a week); the site reads the published files.
 
 terraform {
   required_version = ">= 1.10"
@@ -141,31 +143,50 @@ module "load" {
   })
 }
 
-# Resource-based policy on the function: lets S3 (this bucket, this account) invoke it.
-resource "aws_lambda_permission" "s3_invoke_load" {
-  statement_id   = "AllowS3Invoke"
-  action         = "lambda:InvokeFunction"
-  function_name  = module.load.function_name
-  principal      = "s3.amazonaws.com"
-  source_arn     = aws_s3_bucket.raw.arn
-  source_account = local.account_id
-}
+# --- publish Lambda (inside the VPC: reads RDS, writes the data bucket via the gateway endpoint) --
 
-resource "aws_s3_bucket_notification" "raw" {
-  bucket = aws_s3_bucket.raw.id
+module "publish" {
+  source = "../lambda_function"
 
-  lambda_function {
-    lambda_function_arn = module.load.arn
-    events              = ["s3:ObjectCreated:*"]
-    filter_prefix       = "raw/"
-    filter_suffix       = ".json.gz"
+  name        = "${var.name}-publish"
+  handler     = "afs.handlers.publish.handler"
+  zip_path    = var.lambda_zip
+  timeout     = 300
+  memory_size = 1024 # renders ~6.5k JSON files in memory; more memory also means more CPU
+
+  environment = merge(var.connection_env, {
+    DB_USER     = "afs_reader"
+    DATA_BUCKET = var.data_bucket
+  })
+
+  vpc = {
+    subnet_ids         = var.subnet_ids
+    security_group_ids = [var.lambda_security_group_id]
   }
 
-  # S3 test-invokes the function when the notification is saved; the permission must exist first.
-  depends_on = [aws_lambda_permission.s3_invoke_load]
+  policy_json = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "s3:PutObject"
+        Resource = "${var.data_bucket_arn}/api/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "rds-db:connect"
+        Resource = "${var.dbuser_arn_prefix}/afs_reader"
+      },
+    ]
+  })
 }
 
-# --- Weekly schedule (prod) --------------------------------------------------------------------
+# --- Schedules (prod) --------------------------------------------------------------------------
+#
+# Weekly: start the ingest state machine. Daily: the sleep state machine, a
+# safety net that stops the database if anything left it running (a failed
+# run, a manual `afs remote-db start`, or AWS restarting a stopped instance
+# after 7 days, which it always does).
 
 data "aws_iam_policy_document" "scheduler_assume" {
   statement {
@@ -185,29 +206,29 @@ data "aws_iam_policy_document" "scheduler_assume" {
 resource "aws_iam_role" "scheduler" {
   count = var.schedule_enabled ? 1 : 0
 
-  name               = "${var.name}-fetch-scheduler"
+  name               = "${var.name}-ingest-scheduler"
   assume_role_policy = data.aws_iam_policy_document.scheduler_assume.json
 }
 
 resource "aws_iam_role_policy" "scheduler" {
   count = var.schedule_enabled ? 1 : 0
 
-  name = "invoke-fetch"
+  name = "start-executions"
   role = aws_iam_role.scheduler[0].id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect   = "Allow"
-      Action   = "lambda:InvokeFunction"
-      Resource = module.fetch.arn
+      Action   = "states:StartExecution"
+      Resource = [aws_sfn_state_machine.ingest.arn, aws_sfn_state_machine.sleep.arn]
     }]
   })
 }
 
-resource "aws_scheduler_schedule" "fetch" {
+resource "aws_scheduler_schedule" "ingest" {
   count = var.schedule_enabled ? 1 : 0
 
-  name                         = "${var.name}-weekly-fetch"
+  name                         = "${var.name}-weekly-ingest"
   schedule_expression          = var.schedule_expression
   schedule_expression_timezone = "America/Chicago"
 
@@ -216,7 +237,26 @@ resource "aws_scheduler_schedule" "fetch" {
   }
 
   target {
-    arn      = module.fetch.arn
+    arn      = aws_sfn_state_machine.ingest.arn
     role_arn = aws_iam_role.scheduler[0].arn
+    input    = jsonencode({})
+  }
+}
+
+resource "aws_scheduler_schedule" "sleep" {
+  count = var.schedule_enabled ? 1 : 0
+
+  name                         = "${var.name}-daily-db-sleep"
+  schedule_expression          = var.sleep_schedule_expression
+  schedule_expression_timezone = "America/Chicago"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_sfn_state_machine.sleep.arn
+    role_arn = aws_iam_role.scheduler[0].arn
+    input    = jsonencode({})
   }
 }

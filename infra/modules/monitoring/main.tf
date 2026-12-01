@@ -1,9 +1,12 @@
 # Alarms -> SNS -> email. Used by prod.
 #
-# Each alarm watches a symptom someone should act on: a Lambda erroring, the
-# weekly schedule failing to invoke fetch, the public API returning 5xx, or
-# the database running hot or out of disk. treat_missing_data = notBreaching:
-# no traffic is not a problem.
+# Each alarm watches a symptom someone should act on: the weekly ingest
+# failing (as a whole, or one Lambda in it), a schedule failing to start it,
+# or the database running hot or out of disk. treat_missing_data =
+# notBreaching: no traffic is not a problem, and the database is stopped
+# (reporting no metrics at all) except during the weekly ingest.
+#
+# There is no API alarm: the public API is static files on CloudFront.
 
 terraform {
   required_version = ">= 1.10"
@@ -31,8 +34,9 @@ locals {
   actions = [aws_sns_topic.alerts.arn]
 }
 
-# Any error from fetch, load, or query. Load also errors on purpose when more
-# than 1% of rows are rejected (an upstream format change).
+# Any error from a pipeline Lambda. Load also errors on purpose when more than
+# 1% of rows are rejected (an upstream format change). These say *which* step
+# failed; the state machine alarm below says the run as a whole failed.
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   for_each = var.function_names
 
@@ -51,11 +55,31 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   ok_actions          = local.actions
 }
 
-# The scheduler tried to invoke fetch and the invocation failed (e.g. a broken
-# role), which never shows up as a Lambda error because the Lambda never ran.
+# Covers what no Lambda alarm can: the database never waking, the CloudFront
+# invalidation failing, or the run timing out.
+resource "aws_cloudwatch_metric_alarm" "ingest_failures" {
+  for_each = toset(["ExecutionsFailed", "ExecutionsTimedOut"])
+
+  alarm_name          = "${var.name}-ingest-${lower(trimprefix(each.value, "Executions"))}"
+  alarm_description   = "The ingest state machine ${lower(trimprefix(each.value, "Executions"))}. Open the failed execution in the Step Functions console."
+  namespace           = "AWS/States"
+  metric_name         = each.value
+  dimensions          = { StateMachineArn = var.state_machine_arn }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.actions
+  ok_actions          = local.actions
+}
+
+# A schedule tried to start a state machine and couldn't (e.g. a broken role),
+# which never shows up as an execution failure because none started.
 resource "aws_cloudwatch_metric_alarm" "schedule_failures" {
   alarm_name          = "${var.name}-schedule-target-errors"
-  alarm_description   = "EventBridge Scheduler could not invoke the weekly fetch."
+  alarm_description   = "EventBridge Scheduler could not start the weekly ingest or the daily database sleep."
   namespace           = "AWS/Scheduler"
   metric_name         = "TargetErrorCount"
   dimensions          = { ScheduleGroup = "default" }
@@ -66,22 +90,6 @@ resource "aws_cloudwatch_metric_alarm" "schedule_failures" {
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = local.actions
-}
-
-resource "aws_cloudwatch_metric_alarm" "api_5xx" {
-  alarm_name          = "${var.name}-api-5xx"
-  alarm_description   = "The read API returned 5 or more server errors in 5 minutes."
-  namespace           = "AWS/ApiGateway"
-  metric_name         = "5xx"
-  dimensions          = { ApiId = var.api_id, Stage = "$default" }
-  statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = 1
-  threshold           = 5
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = local.actions
-  ok_actions          = local.actions
 }
 
 resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
@@ -111,9 +119,11 @@ resource "aws_cloudwatch_metric_alarm" "rds_storage" {
   evaluation_periods  = 1
   threshold           = 2 * 1024 * 1024 * 1024
   comparison_operator = "LessThanThreshold"
-  treat_missing_data  = "breaching" # no storage metric at all means the instance is gone
-  alarm_actions       = local.actions
-  ok_actions          = local.actions
+  # Not "breaching": a stopped instance reports nothing, which is normal here.
+  # (Deletion protection guards against the instance actually disappearing.)
+  treat_missing_data = "notBreaching"
+  alarm_actions      = local.actions
+  ok_actions         = local.actions
 }
 
 variable "name" {
@@ -129,8 +139,9 @@ variable "function_names" {
   type        = map(string)
 }
 
-variable "api_id" {
-  type = string
+variable "state_machine_arn" {
+  description = "The ingest state machine."
+  type        = string
 }
 
 variable "db_identifier" {

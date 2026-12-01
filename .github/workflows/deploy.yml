@@ -6,7 +6,9 @@
 #   apply  runs ONLY when infrastructure (or Lambda code) changes, gated by the
 #          `production` environment (required reviewer). Review the plan in the
 #          plan job's summary, then approve; apply uses that saved plan file, so
-#          it applies what you reviewed or fails as stale. Runs migrations.
+#          it applies what you reviewed or fails as stale. Then runs the ingest
+#          state machine (wake DB, migrate, fetch, load, republish /api/*, stop
+#          DB, ~10-15 min), so new code reaches the published data right away.
 #   site   uploads frontend/ in the reviewer-free `production-site` environment
 #          with the web-deploy role, which can only write the site bucket and
 #          invalidate CloudFront. A frontend-only merge goes live with no approval.
@@ -134,8 +136,8 @@ jobs:
       - run: terraform -chdir=infra/envs/prod init -input=false
       - name: terraform apply (the reviewed plan)
         run: terraform -chdir=infra/envs/prod apply -input=false -no-color tfplan
-      - name: run migrations
-        run: uv run afs remote-migrate --env prod --profile ""
+      - name: run the ingest (migrations, load, republish the static API)
+        run: uv run afs remote-ingest --env prod --profile ""
 
   site:
     needs: [plan, apply]

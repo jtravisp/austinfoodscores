@@ -47,54 +47,100 @@ def _profile(args: argparse.Namespace) -> str | None:
 
 
 def cmd_remote_migrate(args: argparse.Namespace) -> None:
-    """Invoke the migrate Lambda in AWS, optionally with the master password for role bootstrap."""
+    """Invoke the migrate Lambda in AWS, optionally with the master password for role bootstrap.
+
+    The database sleeps between ingests, so this wakes it if needed and stops it
+    again afterwards. (The weekly ingest also runs pending migrations first.)
+    """
     import json
 
     import boto3
 
+    from afs import remote
+
     session = boto3.Session(profile_name=_profile(args))
+    rds = session.client("rds")
+    identifier = remote.db_identifier(args.env)
     payload = {}
     if args.bootstrap:
         # RDS keeps the master password in Secrets Manager; read it here (outside the
         # VPC) and hand it to the in-VPC function in the invocation payload.
-        instance = session.client("rds").describe_db_instances(DBInstanceIdentifier=f"afs-{args.env}")["DBInstances"][0]
+        instance = rds.describe_db_instances(DBInstanceIdentifier=identifier)["DBInstances"][0]
         secret = session.client("secretsmanager").get_secret_value(SecretId=instance["MasterUserSecret"]["SecretArn"])
         payload["master_password"] = json.loads(secret["SecretString"])["password"]
 
-    response = session.client("lambda").invoke(
-        FunctionName=f"afs-{args.env}-migrate",
-        Payload=json.dumps(payload).encode(),
-    )
-    body = json.loads(response["Payload"].read())
+    with remote.db_awake(rds, identifier):
+        response = session.client("lambda").invoke(
+            FunctionName=f"afs-{args.env}-migrate",
+            Payload=json.dumps(payload).encode(),
+        )
+        body = json.loads(response["Payload"].read())
     if "FunctionError" in response:
         raise SystemExit(f"migrate failed: {body.get('errorType')}: {body.get('errorMessage')}")
     print(body)
 
 
-def cmd_remote_fetch(args: argparse.Namespace) -> None:
-    """Invoke the fetch Lambda (dev has no schedule). The S3 upload then triggers the load."""
-    import json
+def _state_machine_arn(session, env: str) -> str:
+    account = session.client("sts").get_caller_identity()["Account"]
+    return f"arn:aws:states:{session.region_name or 'us-east-1'}:{account}:stateMachine:afs-{env}-ingest"
 
+
+def cmd_remote_ingest(args: argparse.Namespace) -> None:
+    """Run the ingest state machine: wake DB, migrate, fetch, load, publish, invalidate, stop DB."""
     import boto3
 
+    from afs import remote
+
     session = boto3.Session(profile_name=_profile(args))
-    response = session.client("lambda").invoke(FunctionName=f"afs-{args.env}-fetch", Payload=b"{}")
-    body = json.loads(response["Payload"].read())
-    if "FunctionError" in response:
-        raise SystemExit(f"fetch failed: {body.get('errorType')}: {body.get('errorMessage')}")
-    print(body)
+    try:
+        execution = remote.run_execution(
+            session.client("stepfunctions"), _state_machine_arn(session, args.env), wait=not args.no_wait
+        )
+    except RuntimeError as exc:
+        raise SystemExit(f"ingest failed: {exc} (see the execution in the Step Functions console)")
+    print(execution.get("output") or execution["status"])
+
+
+def cmd_remote_db(args: argparse.Namespace) -> None:
+    """Check, start, or stop the environment's database by hand."""
+    import boto3
+
+    from afs import remote
+
+    rds = boto3.Session(profile_name=_profile(args)).client("rds")
+    identifier = remote.db_identifier(args.env)
+    if args.action == "start":
+        remote.ensure_available(rds, identifier)
+        print(f"{identifier}: available. Stop it when you're done (the daily sleep schedule will otherwise).")
+    elif args.action == "stop":
+        remote.stop(rds, identifier)
+    else:
+        print(f"{identifier}: {remote.db_status(rds, identifier)}")
+
+
+def cmd_publish(args: argparse.Namespace) -> None:
+    """Render the static API from the local database and report what would be uploaded."""
+    from afs import publish
+
+    with db.connect() as conn:
+        files = list(publish.build(conn))
+    total = sum(len(f.body) for f in files)
+    largest = max(files, key=lambda f: len(f.body))
+    print(f"{len(files)} files, {total / 1e6:.1f} MB; largest {largest.key} at {len(largest.body) / 1e6:.2f} MB")
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
     """Serve the site locally the way CloudFront does: frontend/ at /, the read API at /api/*.
 
+    /api/* is answered live from DATABASE_URL here; in AWS the same responses are
+    static files written by the publish step.
+
     One origin, so no CORS, and the same Content-Security-Policy header as
     CloudFront (read from the file Terraform uses), so CSP problems show up here first.
     """
     import mimetypes
-    import re
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    from urllib.parse import parse_qsl, unquote, urlsplit
+    from urllib.parse import unquote, urlsplit
 
     from afs import api
 
@@ -107,7 +153,6 @@ def cmd_serve(args: argparse.Namespace) -> None:
     site = (root / "frontend").resolve()
     csp = (root / "infra" / "modules" / "frontend" / "csp.txt").read_text(encoding="utf-8").strip()
     conn = db.connect()
-    detail = re.compile(r"^/api/establishments/([^/]+)$")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -118,16 +163,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
                 self.static(unquote(url.path))
 
         def api(self, url):
-            query, path_params = dict(parse_qsl(url.query)), {}
-            if url.path == "/api/establishments":
-                route_key = "GET /api/establishments"
-            elif url.path == "/api/stats/decliners":
-                route_key = "GET /api/stats/decliners"
-            elif match := detail.match(url.path):
-                route_key, path_params = "GET /api/establishments/{facility_id}", {"facility_id": match.group(1)}
-            else:
-                route_key = f"GET {url.path}"
-            status, content_type, body = api.route(conn, route_key, query, path_params)
+            # Same paths CloudFront serves from the published files; query strings are ignored there too.
+            status, content_type, body = api.route(conn, url.path)
             self.reply(status, content_type, api.to_json(body).encode())
 
         def static(self, path):
@@ -180,12 +217,22 @@ def main() -> None:
     remote.add_argument("--profile", help='AWS profile (default: afs-<env>; "" = ambient credentials, e.g. CI)')
     remote.set_defaults(func=cmd_remote_migrate)
 
-    rfetch = sub.add_parser("remote-fetch", help="run the fetch Lambda in AWS (triggers a load)")
-    rfetch.add_argument("--env", required=True, choices=["dev", "prod"])
-    rfetch.add_argument("--profile", help='AWS profile (default: afs-<env>; "" = ambient credentials, e.g. CI)')
-    rfetch.set_defaults(func=cmd_remote_fetch)
+    ringest = sub.add_parser("remote-ingest", help="run the ingest state machine in AWS and wait for it")
+    ringest.add_argument("--env", required=True, choices=["dev", "prod"])
+    ringest.add_argument("--profile", help='AWS profile (default: afs-<env>; "" = ambient credentials, e.g. CI)')
+    ringest.add_argument("--no-wait", action="store_true", help="start the execution and return")
+    ringest.set_defaults(func=cmd_remote_ingest)
 
-    serve = sub.add_parser("serve", help="run the read API locally against DATABASE_URL")
+    rdb = sub.add_parser("remote-db", help="status, start, or stop the database in AWS")
+    rdb.add_argument("action", choices=["status", "start", "stop"])
+    rdb.add_argument("--env", required=True, choices=["dev", "prod"])
+    rdb.add_argument("--profile", help='AWS profile (default: afs-<env>; "" = ambient credentials, e.g. CI)')
+    rdb.set_defaults(func=cmd_remote_db)
+
+    pub = sub.add_parser("publish", help="render the static API from the local database (report only)")
+    pub.set_defaults(func=cmd_publish)
+
+    serve = sub.add_parser("serve", help="serve frontend/ and a live /api against DATABASE_URL")
     serve.add_argument("--port", type=int, default=8001)
     serve.set_defaults(func=cmd_serve)
 

@@ -1,4 +1,4 @@
-# Helper used by the database, ingest, and api modules: one Lambda function
+# Helper used by the database and ingest modules: one Lambda function
 # with its own IAM role and log group. Every function ships the same zip
 # (build/lambda.zip); `handler` picks the entry point.
 

@@ -2,12 +2,15 @@
 //
 // Everything is same-origin: the page and /api/* come from one host (CloudFront
 // in AWS, `afs serve` locally), so there is no API URL to configure and no CORS.
+// In AWS, /api/* is static JSON published after each weekly load: no query
+// parameters, so filtering happens here (see data.js).
 //
 // Security note: names and addresses come from a third-party dataset. They are
 // only ever inserted with textContent / setAttribute (see el()), never innerHTML.
 
 /* global L */
 
+import { daysSince, parseDate, recentDecliners } from "./data.js";
 import { buildIndex, search } from "./search.js";
 
 const API = "/api";
@@ -35,12 +38,6 @@ const svg = (tag, attrs = {}) => {
   return node;
 };
 
-// API dates are 'YYYY-MM-DD'. new Date('2026-05-05') would parse as UTC midnight,
-// which is the previous evening in Austin, so build a local date instead.
-function parseDate(iso) {
-  const [y, m, d] = iso.split("-").map(Number);
-  return new Date(y, m - 1, d);
-}
 const fmtDate = (iso) => parseDate(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 
 async function getJSON(path) {
@@ -294,7 +291,7 @@ async function showEstablishment(id) {
     el("p", { class: "trend" }, trendText(e)),
     el("dl", { class: "facts" },
       el("dt", {}, "Last inspected"),
-      el("dd", {}, e.last_inspected_on ? `${fmtDate(e.last_inspected_on)} (${e.days_since_last} days ago)` : "—"),
+      el("dd", {}, e.last_inspected_on ? `${fmtDate(e.last_inspected_on)} (${daysSince(e.last_inspected_on)} days ago)` : "—"),
       el("dt", {}, "Scored inspections"), el("dd", {}, e.scored_inspections),
       el("dt", {}, "Scores under 80"), el("dd", {}, e.inspections_under_80),
     ),
@@ -424,8 +421,8 @@ function showSearchResults() {
 async function showDecliners() {
   showPanel(el("p", { class: "note" }, "Loading…"));
   const { zip } = currentFilters();
-  const data = await getJSON(`/stats/decliners?limit=50${zip ? `&zip=${zip}` : ""}`);
-  const items = data.decliners.map((d) =>
+  const data = await getJSON("/stats/decliners");
+  const items = recentDecliners(data, { zip, limit: 50 }).map((d) =>
     el("li", {},
       el("button", { type: "button", onclick: () => { location.hash = `#/establishment/${d.facility_id}`; } },
         el("div", { class: "name" }, d.name),

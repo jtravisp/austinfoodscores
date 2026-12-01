@@ -11,13 +11,17 @@ Live: **https://austinfood.travispollard.com**
 ## Architecture
 
 ```
-EventBridge (weekly) → fetch Lambda → S3 raw/ → load Lambda (VPC) → RDS Postgres
-                                                                        ↑
-austinfood.travispollard.com → CloudFront ─┬─ /*     → S3 (Leaflet map, OAC)
-                                           └─ /api/* → API Gateway → query Lambda (VPC) ┘
+EventBridge (weekly) → Step Functions:
+    start RDS → migrate → fetch Lambda → S3 raw/ → load Lambda (VPC) → RDS Postgres
+              → publish Lambda (VPC) → S3 data/ (static JSON) → invalidate CloudFront → stop RDS
+
+austinfood.travispollard.com → CloudFront ─┬─ /*     → S3 site bucket (Leaflet map, OAC)
+                                           └─ /api/* → S3 data bucket (published JSON, OAC)
 ```
 
-- **AWS**: Lambda (Python 3.12, arm64), S3, RDS Postgres with IAM auth, API Gateway HTTP API, CloudFront with OAC, Route 53 (zone delegated cross-account from travispollard.com), ACM, EventBridge, SSM Parameter Store, CloudWatch/SNS. No NAT gateway; the in-VPC Lambdas reach S3 through a gateway endpoint.
+The data changes weekly, so every API response is rendered to a file once per week and the database is stopped the rest of the time (about 15 minutes of runtime a week). Prod costs about $4/month instead of about $15.50 with an always-on database.
+
+- **AWS**: Lambda (Python 3.12, arm64), Step Functions, S3, RDS Postgres with IAM auth, CloudFront with OAC, Route 53 (zone delegated cross-account from travispollard.com), ACM, EventBridge Scheduler, SSM Parameter Store, CloudWatch/SNS. No NAT gateway; the in-VPC Lambdas reach S3 through a gateway endpoint.
 - **Terraform**: reusable modules plus separate `dev` and `prod` root modules, deployed to separate AWS accounts.
 - **CI/CD**: GitHub Actions with AWS OIDC. Tests and dev/prod plans on every PR; merging to `main` plans prod, waits for approval, then applies exactly that plan. Dev is a disposable sandbox started and stopped from a manual workflow.
 
@@ -32,9 +36,10 @@ uv sync
 uv run afs migrate              # apply schema migrations
 uv run afs fetch                # full snapshot -> data/raw/YYYY-MM-DD/*.json.gz
 uv run afs load data/raw/<date>/<file>.json.gz
-uv run afs serve                # map + API at http://localhost:8001
+uv run afs serve                # map + a live API at http://localhost:8001
+uv run afs publish              # render the static API from the local DB (sizes only)
 uv run pytest                   # unit + integration tests
-node --test frontend/*.test.mjs  # frontend unit tests (search)
+node --test frontend/*.test.mjs  # frontend unit tests (search, dates, decliners)
 ```
 
 Then explore: `docker compose exec db psql -U afs -d afs -c "SELECT * FROM establishment_metrics LIMIT 5"`.
