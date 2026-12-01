@@ -2,11 +2,6 @@ variable "name" {
   type = string
 }
 
-variable "api_endpoint" {
-  description = "API Gateway base URL (https://xxxx.execute-api.<region>.amazonaws.com); becomes the /api/* origin."
-  type        = string
-}
-
 variable "domain" {
   description = "Custom domain with a Route 53 zone of the same name (prod). null = use the *.cloudfront.net domain (dev)."
   type        = string
@@ -14,7 +9,7 @@ variable "domain" {
 }
 
 variable "force_destroy" {
-  description = "Allow destroying the site bucket with objects in it (dev)."
+  description = "Allow destroying the site and data buckets with objects in them (dev)."
   type        = bool
   default     = false
 }

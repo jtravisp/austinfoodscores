@@ -37,16 +37,21 @@ Austin Public Health publishes food establishment inspection scores (Socrata dat
 - Attribution for OSM tiles and the City of Austin data source.
 
 ### API
-| Endpoint | Returns |
-|---|---|
-| `GET /api/establishments?bbox=&band=&zip=` | GeoJSON FeatureCollection; one Point feature per establishment with coordinates. `bbox` = `west,south,east,north` (Leaflet order); `band` = comma list of `green,yellow,red`; `zip` = 5 digits. Properties: `facility_id, name, address, zip5, latest_score, latest_band, trend, score_delta, days_since_last`. |
-| `GET /api/establishments/{facility_id}` | All metrics, plus `history` (`id, inspected_on, score, band, process`, newest first). 404 if unknown. |
-| `GET /api/stats/decliners?limit=&zip=` | `{min_drop, window_days, decliners: [...]}`, worst drop first. `limit` 1–100 (default 25). |
 
-Errors: 400 `{"error": "..."}` for invalid parameters. Responses are gzipped when the client accepts it and cacheable for 5 minutes.
+Static JSON files, regenerated after every weekly load (since Phase 6, 2026-12). There are no query parameters: the frontend loads what it needs and filters in the browser.
+
+| Path | Returns |
+|---|---|
+| `GET /api/establishments` | GeoJSON FeatureCollection; one Point feature per establishment with coordinates. Properties: `facility_id, name, address, zip5, latest_score, latest_band, trend, score_delta`. |
+| `GET /api/establishments/{facility_id}` | All metrics, plus `history` (`id, inspected_on, score, band, process`, newest first). 404 if unknown. |
+| `GET /api/stats/decliners` | `{min_drop, window_days, decliners: [...]}`: every decliner as of the publish, worst drop first. The browser drops any that have since aged out of the window, filters by ZIP, and shows the top 50. |
+
+Anything relative to today (days since the last inspection) is computed in the browser, because a file can be up to a week old. Responses are compressed by CloudFront; browsers cache them for 5 minutes, CloudFront for a day (each publish invalidates `/api/*`).
+
+Superseded (Phase 3–5): a live API Gateway + Lambda with `bbox`/`band`/`zip`/`limit` query parameters. Its only client was this frontend, which already loaded everything once and filtered locally.
 
 ### Ingest
-- Weekly scheduled pull in prod; manual trigger in dev (90-day slice).
+- Weekly scheduled run in prod (a Step Functions state machine: wake the database, migrate, fetch, load, publish the static API, stop the database); manual run in dev (90-day slice).
 - Raw API responses are archived to S3 unchanged, so any load can be replayed.
 - Loads are idempotent: reprocessing the same raw file changes nothing.
 - Each run is recorded in `ingest_runs` (watermark, row count, status).
@@ -60,7 +65,7 @@ Errors: 400 `{"error": "..."}` for invalid parameters. Responses are gzipped whe
 
 ### Hosting
 
-- Prod: **https://austinfood.travispollard.com**. The site and API share one origin: CloudFront serves the static map from S3 and forwards `/api/*` to API Gateway. There's no CORS, and API responses are cached at the edge.
+- Prod: **https://austinfood.travispollard.com**. The site and API share one origin: CloudFront serves the static map from one S3 bucket and `/api/*` from another (the published JSON). There's no CORS, and API responses are cached at the edge.
 - Dev: the same layout on the distribution's default `*.cloudfront.net` domain. Dev is rebuilt each session, so its URL changes.
 - The domain is a zone delegated from `travispollard.com`, following the pattern used by ncoer.travispollard.com.
 
@@ -93,10 +98,10 @@ Snapshot as of 2026-10-08: trend is stable for 2,987 establishments, declining f
 
 | Area | Requirement |
 |---|---|
-| Cost | Prod ≤ ~$25/mo, dev ≤ ~$10/mo (AWS Budgets alert at 80%/100%). No NAT gateway, no interface endpoints unless justified. |
+| Cost | Prod ≤ ~$25/mo budget; target ~$4/mo since Phase 6 (the database runs only during the weekly ingest). Dev ≤ ~$10/mo. AWS Budgets alert at 80%/100%. No NAT gateway, no interface endpoints unless justified. |
 | Security | RDS private, IAM database auth, app token in SSM SecureString, no long-lived AWS keys (SSO locally, OIDC in CI), S3 behind CloudFront OAC. |
 | Isolation | Separate AWS account per environment. |
-| Reliability | Prod RDS has deletion protection and automated backups. Ingest failures alarm to SNS email. |
+| Reliability | Prod RDS has deletion protection and a final snapshot. The database is rebuilt, if ever needed, by replaying the versioned raw S3 archive (RDS automated backups rarely run on a mostly-stopped instance). A failed ingest still stops the database and alarms to SNS email; the site keeps serving the last published data. |
 | Freshness | New source data appears on the map within 7 days of publication. |
 | Testability | Cleaning, transform, and metric logic are pure functions with pytest coverage. |
 | Reproducibility | All AWS resources are Terraform-managed (except the Organization, accounts, and Identity Center). |
@@ -110,6 +115,7 @@ Snapshot as of 2026-10-08: trend is stable for 2,987 establishments, declining f
 | 3 | API | All three endpoints return correct data from dev |
 | 4 | Frontend | Map served from CloudFront (S3 + `/api/*` on one distribution) in dev; DNS delegation for austinfood.travispollard.com in place |
 | 5 | Prod + CI | Prod live at https://austinfood.travispollard.com (✅ 2026-10-09); PR shows plans; an approved merge applies the reviewed prod plan; dev on demand; weekly ingest running |
+| 6 | Cost | `/api/*` served as static files from S3; RDS stopped except during the weekly ingest; API Gateway removed; afs-prod ≈ $4/mo, verified on the AWS bill |
 
 ## Open questions
 

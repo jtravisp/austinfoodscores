@@ -23,3 +23,11 @@ output "migrate_function_name" {
 output "identifier" {
   value = aws_db_instance.this.identifier
 }
+
+output "arn" {
+  value = aws_db_instance.this.arn
+}
+
+output "migrate_function_arn" {
+  value = module.migrate.arn
+}

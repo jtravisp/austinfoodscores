@@ -4,7 +4,7 @@
 -- Roles (all log in with IAM auth tokens via the rds_iam role):
 --   afs_migrator  owns the database and every object in it; runs migrations
 --   afs_loader    read + insert/update (load Lambda). No DELETE: history is never removed.
---   afs_reader    read-only (query Lambda)
+--   afs_reader    read-only (publish Lambda)
 
 DO $$
 BEGIN

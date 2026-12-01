@@ -1,7 +1,7 @@
 """Lambda (outside the VPC): pull a Socrata snapshot and store it in S3.
 
 Env: RAW_BUCKET, TOKEN_PARAM, optional SINCE_DAYS (dev: 90).
-The S3 upload triggers the load Lambda.
+Returns {bucket, key, ...}; the ingest state machine passes it to the load Lambda.
 """
 
 import os
@@ -21,8 +21,9 @@ def handler(event: dict, context) -> dict:
     since = date.today() - timedelta(days=int(since_days)) if since_days else None
 
     key, data, envelope = pipeline.fetch_snapshot(token, since)
-    s3.put_object(Bucket=os.environ["RAW_BUCKET"], Key=key, Body=data, ContentType="application/gzip")
+    bucket = os.environ["RAW_BUCKET"]
+    s3.put_object(Bucket=bucket, Key=key, Body=data, ContentType="application/gzip")
 
-    result = {"key": key, "row_count": envelope["row_count"], "watermark": envelope["watermark"]}
+    result = {"bucket": bucket, "key": key, "row_count": envelope["row_count"], "watermark": envelope["watermark"]}
     print(result)
     return result

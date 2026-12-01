@@ -1,8 +1,8 @@
 # The prod environment: https://austinfood.travispollard.com
 #
 # Same modules as dev; the differences are all here and all deliberate:
-# full dataset, weekly schedule, protected database, flow logs, custom domain,
-# alarms. Applied by CI from the protected `production` GitHub environment.
+# full dataset, weekly ingest + daily DB sleep schedules, protected database,
+# flow logs, custom domain, alarms. Applied by CI from the protected `production` GitHub environment.
 # Locally:  $env:AWS_PROFILE = "afs-prod"; terraform -chdir=infra/envs/prod plan
 
 terraform {
@@ -62,6 +62,8 @@ module "database" {
   lambda_security_group_id = module.network.lambda_security_group_id
   lambda_zip               = local.lambda_zip
 
+  # Automated backups only happen while the instance runs during its backup
+  # window, which it rarely does now; recovery is replaying the raw archive.
   backup_retention_days = 7
   deletion_protection   = true
   skip_final_snapshot   = false
@@ -77,29 +79,24 @@ module "ingest" {
   lambda_security_group_id = module.network.lambda_security_group_id
   connection_env           = module.database.connection_env
   dbuser_arn_prefix        = module.database.dbuser_arn_prefix
+  db_identifier            = module.database.identifier
+  db_arn                   = module.database.arn
+  migrate_function_arn     = module.database.migrate_function_arn
+  data_bucket              = module.frontend.data_bucket
+  data_bucket_arn          = module.frontend.data_bucket_arn
+  distribution_id          = module.frontend.distribution_id
+  distribution_arn         = module.frontend.distribution_arn
 
   since_days       = null  # full dataset
-  force_destroy    = false # the raw archive is the replay history
-  schedule_enabled = true  # Wednesdays 07:00 America/Chicago
-}
-
-module "api" {
-  source = "../../modules/api"
-
-  name                     = local.name
-  lambda_zip               = local.lambda_zip
-  subnet_ids               = module.network.private_subnet_ids
-  lambda_security_group_id = module.network.lambda_security_group_id
-  connection_env           = module.database.connection_env
-  dbuser_arn_prefix        = module.database.dbuser_arn_prefix
+  force_destroy    = false # the raw archive is the replay history (and the backup: see CLAUDE.md)
+  schedule_enabled = true  # ingest Wednesdays 07:00, DB sleep check daily 03:00 (America/Chicago)
 }
 
 module "frontend" {
   source = "../../modules/frontend"
 
-  name         = local.name
-  api_endpoint = module.api.endpoint
-  domain       = "austinfood.travispollard.com" # zone created by infra/dns
+  name   = local.name
+  domain = "austinfood.travispollard.com" # zone created by infra/dns
 }
 
 module "monitoring" {
@@ -108,12 +105,13 @@ module "monitoring" {
   name        = local.name
   alarm_email = var.alarm_email
   function_names = {
-    fetch = module.ingest.fetch_function_name
-    load  = module.ingest.load_function_name
-    query = module.api.query_function_name
+    migrate = module.database.migrate_function_name
+    fetch   = module.ingest.fetch_function_name
+    load    = module.ingest.load_function_name
+    publish = module.ingest.publish_function_name
   }
-  api_id        = module.api.api_id
-  db_identifier = module.database.identifier
+  state_machine_arn = module.ingest.state_machine_arn
+  db_identifier     = module.database.identifier
 }
 
 output "site_url" {
@@ -128,8 +126,12 @@ output "distribution_id" {
   value = module.frontend.distribution_id
 }
 
-output "api_endpoint" {
-  value = module.api.endpoint
+output "data_bucket" {
+  value = module.frontend.data_bucket
+}
+
+output "state_machine_arn" {
+  value = module.ingest.state_machine_arn
 }
 
 output "raw_bucket" {

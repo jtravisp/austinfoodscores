@@ -1,9 +1,10 @@
-"""Lambda (in the VPC): load snapshot files into RDS when they land in S3.
+"""Lambda (in the VPC): load a snapshot file from S3 into RDS.
 
-Triggered by S3 ObjectCreated events on raw/*.json.gz. Connects as
+Invoked by the ingest state machine with the fetch step's output,
+{"bucket": ..., "key": ...}. It also still accepts an S3 event (Records),
+which is handy for replaying a file by hand from the console. Connects as
 afs_loader via IAM auth (env: DB_HOST, DB_PORT, DB_NAME, DB_USER).
-S3 delivers events at least once; load_snapshot is idempotent, so a
-duplicate delivery just records a 'skipped' run.
+load_snapshot is idempotent, so a repeat just records a 'skipped' run.
 """
 
 from urllib.parse import unquote_plus
@@ -16,7 +17,10 @@ s3 = boto3.client("s3")
 
 
 def s3_objects(event: dict) -> list[tuple[str, str]]:
-    """(bucket, key) for each record. Keys arrive URL-encoded ('+' for spaces)."""
+    """(bucket, key) pairs from a direct invocation or an S3 event."""
+    if "bucket" in event and "key" in event:
+        return [(event["bucket"], event["key"])]
+    # S3 event keys arrive URL-encoded ('+' for spaces).
     return [
         (r["s3"]["bucket"]["name"], unquote_plus(r["s3"]["object"]["key"]))
         for r in event.get("Records", [])

@@ -1,6 +1,7 @@
 # Dev on demand. Actions -> dev -> Run workflow (from main):
 #   apply:   build the whole dev environment, set up the DB, load a 90-day
-#            slice, deploy the site (~10 min). Start of a session.
+#            slice, publish it, deploy the site (~15 min). Start of a session.
+#            The DB is stopped afterwards; `afs remote-db start --env dev` wakes it.
 #   destroy: tear dev down to $0. End of a session.
 # The dev apply role only trusts runs on main, so this can't run from a branch.
 name: dev
@@ -58,9 +59,9 @@ jobs:
       - name: database roles + migrations
         if: inputs.action == 'apply'
         run: uv run afs remote-migrate --env dev --bootstrap --profile ""
-      - name: fetch (the S3 upload triggers the load)
+      - name: ingest (fetch, load, publish the static API; then stops the DB)
         if: inputs.action == 'apply'
-        run: uv run afs remote-fetch --env dev --profile ""
+        run: uv run afs remote-ingest --env dev --profile ""
       - name: read outputs
         if: inputs.action == 'apply'
         id: tf

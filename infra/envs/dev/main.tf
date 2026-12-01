@@ -49,7 +49,7 @@ module "network" {
 }
 
 # Dev is disposable: no backups, no final snapshot, no deletion protection.
-# `terraform destroy` between sessions; rebuild with apply + remote-migrate + load.
+# `terraform destroy` between sessions; rebuild with apply + remote-migrate + remote-ingest.
 module "database" {
   source = "../../modules/database"
 
@@ -65,7 +65,7 @@ module "database" {
   apply_immediately     = true
 }
 
-# Dev: 90-day slice, no schedule (trigger with `uv run afs remote-fetch --env dev`).
+# Dev: 90-day slice, no schedules (run with `uv run afs remote-ingest --env dev`).
 module "ingest" {
   source = "../../modules/ingest"
 
@@ -75,21 +75,17 @@ module "ingest" {
   lambda_security_group_id = module.network.lambda_security_group_id
   connection_env           = module.database.connection_env
   dbuser_arn_prefix        = module.database.dbuser_arn_prefix
+  db_identifier            = module.database.identifier
+  db_arn                   = module.database.arn
+  migrate_function_arn     = module.database.migrate_function_arn
+  data_bucket              = module.frontend.data_bucket
+  data_bucket_arn          = module.frontend.data_bucket_arn
+  distribution_id          = module.frontend.distribution_id
+  distribution_arn         = module.frontend.distribution_arn
 
   since_days       = 90
   force_destroy    = true
   schedule_enabled = false
-}
-
-module "api" {
-  source = "../../modules/api"
-
-  name                     = local.name
-  lambda_zip               = local.lambda_zip
-  subnet_ids               = module.network.private_subnet_ids
-  lambda_security_group_id = module.network.lambda_security_group_id
-  connection_env           = module.database.connection_env
-  dbuser_arn_prefix        = module.database.dbuser_arn_prefix
 }
 
 # Dev: no custom domain; the site is served from its *.cloudfront.net name.
@@ -97,7 +93,6 @@ module "frontend" {
   source = "../../modules/frontend"
 
   name          = local.name
-  api_endpoint  = module.api.endpoint
   force_destroy = true
 }
 
@@ -113,8 +108,12 @@ output "distribution_id" {
   value = module.frontend.distribution_id
 }
 
-output "api_endpoint" {
-  value = module.api.endpoint
+output "data_bucket" {
+  value = module.frontend.data_bucket
+}
+
+output "state_machine_arn" {
+  value = module.ingest.state_machine_arn
 }
 
 output "raw_bucket" {

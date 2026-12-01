@@ -1,4 +1,4 @@
-"""API tests: pure parameter parsing, plus routes against a real (test) database."""
+"""API tests: JSON encoding, plus queries and routes against a real (test) database."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -9,35 +9,6 @@ import pytest
 from afs import api
 from afs.pipeline import load_snapshot
 from factories import envelope, row
-
-
-# --- parameter parsing ----------------------------------------------------------------------
-
-def test_parse_bbox_leaflet_order():
-    assert api.parse_bbox("-97.8,30.2,-97.7,30.3") == (-97.8, 30.2, -97.7, 30.3)
-
-
-@pytest.mark.parametrize("value", ["1,2,3", "a,b,c,d", "-97.7,30.2,-97.8,30.3", "-97.8,95,-97.7,96"])
-def test_parse_bbox_rejects_bad_input(value):
-    with pytest.raises(api.BadRequest):
-        api.parse_bbox(value)
-
-
-def test_parse_bands():
-    assert api.parse_bands("Green, red") == ["green", "red"]
-    with pytest.raises(api.BadRequest, match="purple"):
-        api.parse_bands("green,purple")
-
-
-@pytest.mark.parametrize("value", ["0", "101", "ten", "-5"])
-def test_parse_limit_rejects(value):
-    with pytest.raises(api.BadRequest):
-        api.parse_limit(value)
-
-
-def test_parse_zip_rejects_zip4():
-    with pytest.raises(api.BadRequest):
-        api.parse_zip("78704-1234")
 
 
 def test_to_json_handles_dates_and_decimals():
@@ -70,13 +41,13 @@ def seeded(conn):
     return conn
 
 
-def call(conn, route_key, query=None, path=None):
-    status, content_type, body = api.route(conn, route_key, query or {}, path or {})
+def call(conn, path):
+    status, content_type, body = api.route(conn, path)
     return status, json.loads(api.to_json(body))
 
 
 def test_establishments_geojson(seeded):
-    status, body = call(seeded, "GET /api/establishments")
+    status, body = call(seeded, "/api/establishments")
 
     assert status == 200
     assert body["type"] == "FeatureCollection"
@@ -86,30 +57,12 @@ def test_establishments_geojson(seeded):
     assert f100["properties"]["latest_band"] == "yellow"
     assert f100["properties"]["trend"] == "declining"
     assert "lat" not in f100["properties"]
-
-
-@pytest.mark.parametrize(
-    "query, expected",
-    [
-        ({"bbox": "-97.80,30.20,-97.75,30.25"}, {200}),
-        ({"band": "yellow"}, {100}),
-        ({"band": "green,yellow"}, {100, 200}),
-        ({"zip": "78704"}, {200}),
-        ({"zip": "78704", "band": "yellow"}, set()),
-    ],
-)
-def test_establishments_filters(seeded, query, expected):
-    _, body = call(seeded, "GET /api/establishments", query)
-    assert {f["id"] for f in body["features"]} == expected
-
-
-def test_establishments_bad_param_is_400(seeded):
-    status, body = call(seeded, "GET /api/establishments", {"bbox": "nope"})
-    assert status == 400 and "bbox" in body["error"]
+    # Published weekly, so a day count would go stale; the browser computes it.
+    assert "days_since_last" not in f100["properties"]
 
 
 def test_detail_includes_history_newest_first(seeded):
-    status, body = call(seeded, "GET /api/establishments/{facility_id}", path={"facility_id": "100"})
+    status, body = call(seeded, "/api/establishments/100")
 
     assert status == 200
     assert body["name"] == "Place 100"
@@ -118,17 +71,27 @@ def test_detail_includes_history_newest_first(seeded):
 
 
 def test_detail_without_coordinates_still_works(seeded):
-    status, body = call(seeded, "GET /api/establishments/{facility_id}", path={"facility_id": "300"})
+    status, body = call(seeded, "/api/establishments/300")
     assert status == 200 and body["lat"] is None
 
 
-def test_detail_unknown_is_404(seeded):
-    status, _ = call(seeded, "GET /api/establishments/{facility_id}", path={"facility_id": "999"})
+@pytest.mark.parametrize("path", ["/api/establishments/999", "/api/establishments/abc", "/api/establishments/1/x"])
+def test_detail_unknown_or_malformed_is_404(seeded, path):
+    status, _ = call(seeded, path)
     assert status == 404
 
 
+def test_all_details_match_single_detail(seeded):
+    """The bulk query the publish step uses must produce exactly what the per-id query does."""
+    bulk = list(api.all_establishment_details(seeded))
+
+    assert [d["facility_id"] for d in bulk] == [100, 200, 300]
+    for d in bulk:
+        assert api.to_json(d) == api.to_json(api.establishment_detail(seeded, d["facility_id"]))
+
+
 def test_decliners(seeded):
-    status, body = call(seeded, "GET /api/stats/decliners")
+    status, body = call(seeded, "/api/stats/decliners")
 
     assert status == 200
     assert [d["facility_id"] for d in body["decliners"]] == [100]
@@ -136,6 +99,7 @@ def test_decliners(seeded):
     assert body["min_drop"] == 10 and body["window_days"] == 180
 
 
-def test_unknown_route_is_404(seeded):
-    status, _ = call(seeded, "DELETE /api/establishments")
-    assert status == 404
+@pytest.mark.parametrize("path", ["/api", "/api/stats", "/api/nope"])
+def test_unknown_path_is_404(seeded, path):
+    status, body = call(seeded, path)
+    assert status == 404 and body == {"error": "not found"}
