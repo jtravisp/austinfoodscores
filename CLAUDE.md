@@ -192,7 +192,7 @@ Modeled on ncoer.travispollard.com (`../armybandncoer/infra/dns` and `infra/prod
 - `src/afs/api.py` holds the queries; `src/afs/publish.py` (`build(conn)` → `File(key, content_type, body)`) renders them; `handlers/publish.py` uploads with 32 threads (~6.5k files, ~6.7 MB, a few seconds). `api.all_establishment_details()` builds every detail in two queries; a test pins it to the per-id query's output.
 - Every file is rewritten each run (no diffing): ~6.5k PUTs/week ≈ 3¢/month, and a shape change reaches every file.
 - `api.route(conn, path)` answers the same paths live, for `uv run afs serve` (local, **port 8001**; 8080 is taken by qBittorrent on the dev machine). A test asserts each published file equals `route()` for its path. `uv run afs publish` renders from the local DB and reports counts/sizes (it can't write a directory: `api/establishments` is both a key and a prefix, which S3 allows and a filesystem doesn't).
-- No server-side compression needed: CloudFront compresses S3 objects (`compress = true`). The full map is ~1.9 MB raw.
+- No server-side compression needed: CloudFront compresses S3 objects (`compress = true`), but **only content types on its list**. `application/geo+json` isn't (verified in dev: same bytes, gzipped as `application/json`, not as `geo+json`), so every file, the GeoJSON included, is published as `application/json`. The full map is ~1.9 MB raw.
 
 ## Python
 

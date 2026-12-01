@@ -49,7 +49,7 @@ def test_publish_upload_all_puts_every_file_with_headers():
     from afs.handlers.publish import upload_all
 
     files = [publish.File(f"api/establishments/{i}", "application/json", b"{}") for i in range(100)]
-    files.append(publish.File("api/establishments", "application/geo+json", b'{"type":"FeatureCollection"}'))
+    files.append(publish.File("api/establishments", "text/plain", b'{"type":"FeatureCollection"}'))
     s3 = FakeS3()
 
     result = upload_all(s3, "data-bucket", files)
@@ -58,5 +58,5 @@ def test_publish_upload_all_puts_every_file_with_headers():
     assert {p["Key"] for p in s3.puts} == {f.key for f in files}
     geo = next(p for p in s3.puts if p["Key"] == "api/establishments")
     assert geo["Bucket"] == "data-bucket"
-    assert geo["ContentType"] == "application/geo+json"
+    assert geo["ContentType"] == "text/plain"  # passed through as given
     assert geo["CacheControl"] == publish.CACHE_CONTROL

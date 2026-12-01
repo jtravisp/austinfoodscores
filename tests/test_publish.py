@@ -32,8 +32,8 @@ def test_build_writes_one_file_per_path(seeded):
         "api/establishments/100",
         "api/establishments/200",
     }
-    assert files["api/establishments"].content_type == "application/geo+json"
-    assert files["api/establishments/100"].content_type == "application/json"
+    # Not application/geo+json: CloudFront doesn't compress that type (verified in dev).
+    assert all(f.content_type == "application/json" for f in files.values())
 
 
 def test_files_match_live_routes(seeded):

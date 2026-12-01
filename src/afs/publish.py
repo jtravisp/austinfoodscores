@@ -37,7 +37,8 @@ def _file(key: str, content_type: str, body: dict) -> File:
 
 def build(conn: psycopg.Connection) -> Iterator[File]:
     """Every file the site reads: the map, the decliners, and one detail per establishment."""
-    yield _file("api/establishments", "application/geo+json", api.establishments_geojson(conn))
+    # application/json, not geo+json: CloudFront won't compress geo+json (see api.route).
+    yield _file("api/establishments", "application/json", api.establishments_geojson(conn))
     yield _file("api/stats/decliners", "application/json", api.decliners(conn))
     for detail in api.all_establishment_details(conn):
         yield _file(f"api/establishments/{detail['facility_id']}", "application/json", detail)

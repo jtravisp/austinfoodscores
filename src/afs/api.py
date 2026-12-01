@@ -114,7 +114,9 @@ def route(conn: psycopg.Connection, path: str) -> tuple[int, str, dict]:
     404 for anything that has no file.
     """
     if path == "/api/establishments":
-        return 200, "application/geo+json", establishments_geojson(conn)
+        # GeoJSON, but labeled application/json: CloudFront only compresses types
+        # on its list, and geo+json isn't (the map is ~1.9 MB raw, ~250 KB gzipped).
+        return 200, "application/json", establishments_geojson(conn)
     if path == "/api/stats/decliners":
         return 200, "application/json", decliners(conn)
     if match := _DETAIL_PATH.match(path):
