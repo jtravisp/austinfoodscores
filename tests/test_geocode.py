@@ -75,8 +75,9 @@ def test_census_splits_large_inputs_into_batches(monkeypatch):
 
 # --- location ------------------------------------------------------------------------------------
 
-def test_location_accepts_address_level_matches_and_asks_for_storage():
-    places = FakePlaces(point())
+@pytest.mark.parametrize("place_type", sorted(geocode.LOCATION_PLACE_TYPES))
+def test_location_accepts_address_level_matches_and_asks_for_storage(place_type):
+    places = FakePlaces(point(place_type=place_type))
     assert geocode.location(places, "4401 N IH 35", "Georgetown") == (30.62, -97.67, "78626")
     call = places.calls[0]
     assert call["IntendedUse"] == "Storage"   # we keep results; SingleUse results may not be cached

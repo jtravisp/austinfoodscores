@@ -33,7 +33,9 @@ CENSUS_URL = "https://geocoding.geo.census.gov/geocoder/locations/addressbatch"
 CENSUS_BATCH = 5000  # the service allows 10,000 per request
 RETRY_MISSES_DAYS = 30
 BBOX = (-98.4, 30.2, -97.0, 31.1)  # west, south, east, north
-LOCATION_PLACE_TYPES = {"PointAddress", "InterpolatedAddress"}  # not Street: a highway's midpoint is miles off
+# Address-level matches only. Secondary = a suite inside a matched building.
+# Not Street: a highway's midpoint can be miles off.
+LOCATION_PLACE_TYPES = {"PointAddress", "InterpolatedAddress", "SecondaryAddress", "InferredSecondaryAddress"}
 
 
 @dataclass(frozen=True)
