@@ -254,7 +254,7 @@ infra/bootstrap/{dev,prod}, infra/dns, infra/modules/*, infra/envs/{dev,prod}
 4. ✅ Frontend (dev, verified 2026-10-09) and DNS delegation for austinfood.travispollard.com.
 5. ✅ Prod (live 2026-10-09 at austinfood.travispollard.com) + CI/CD. The first pipeline deploy was approved and succeeded 2026-10-09, and dev was destroyed via `dev.yml` (61 resources).
 6. ✅ Cost: static `/api/*` from S3 + RDS stopped between weekly ingests (Step Functions). Deployed 2026-12-01 (PRs #7, #8); first prod ingest 60 s, DB stopped after. Still to confirm: the first scheduled Wednesday run, and afs-prod ≈ $4/mo on the December bill (from ~$15.50).
-7. 🚧 Williamson County (WCCHD) on the same map: second source, text ids, geocoding, agency label, IHH badge. Branch `phase7-williamson`, started 2026-12-02. Verified locally against the real file (2,223 establishments, 6,712 inspections, 1,793 geocoded by Census alone).
+7. ✅ Williamson County (WCCHD) on the same map: second source, text ids, geocoding, agency label, IHH badge. Deployed 2026-12-02 (PR #11): 6,712 inspections, 2,212 of 2,223 businesses on the map (Census 1,793, Amazon Location 419 from 353 lookups, 10 unmatched); 8,544 map points. Still to confirm: the next Wednesday run (WCCHD likely `skipped`), and Amazon Location's cost on the December bill. Owner to email WCCHD (eh@wilco.org) about the broken `.zip1` link and the refresh schedule.
 
 ## Related repos
 
