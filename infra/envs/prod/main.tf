@@ -105,10 +105,11 @@ module "monitoring" {
   name        = local.name
   alarm_email = var.alarm_email
   function_names = {
-    migrate = module.database.migrate_function_name
-    fetch   = module.ingest.fetch_function_name
-    load    = module.ingest.load_function_name
-    publish = module.ingest.publish_function_name
+    migrate     = module.database.migrate_function_name
+    fetch       = module.ingest.fetch_function_name
+    fetch_wcchd = module.ingest.fetch_wcchd_function_name
+    load        = module.ingest.load_function_name
+    publish     = module.ingest.publish_function_name
   }
   state_machine_arn = module.ingest.state_machine_arn
   db_identifier     = module.database.identifier

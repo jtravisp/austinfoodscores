@@ -51,8 +51,8 @@ def test_establishments_geojson(seeded):
 
     assert status == 200
     assert body["type"] == "FeatureCollection"
-    assert {f["id"] for f in body["features"]} == {100, 200}   # 300 has no coordinates
-    f100 = next(f for f in body["features"] if f["id"] == 100)
+    assert {f["id"] for f in body["features"]} == {"100", "200"}   # 300 has no coordinates
+    f100 = next(f for f in body["features"] if f["id"] == "100")
     assert f100["geometry"] == {"type": "Point", "coordinates": [-97.74, 30.27]}  # GeoJSON is [lon, lat]
     assert f100["properties"]["latest_band"] == "yellow"
     assert f100["properties"]["trend"] == "declining"
@@ -68,6 +68,8 @@ def test_detail_includes_history_newest_first(seeded):
     assert body["name"] == "Place 100"
     assert body["score_delta"] == -14
     assert [h["score"] for h in body["history"]] == [78, 92, 95]
+    assert body["source"] == "austin"
+    assert body["history"][0]["result"] is None   # Austin publishes no pass/fail
 
 
 def test_detail_without_coordinates_still_works(seeded):
@@ -75,7 +77,8 @@ def test_detail_without_coordinates_still_works(seeded):
     assert status == 200 and body["lat"] is None
 
 
-@pytest.mark.parametrize("path", ["/api/establishments/999", "/api/establishments/abc", "/api/establishments/1/x"])
+@pytest.mark.parametrize("path", ["/api/establishments/999", "/api/establishments/abc", "/api/establishments/1/x", "/api/establishments/a_b",
+                                  "/api/establishments/..%2F100"])
 def test_detail_unknown_or_malformed_is_404(seeded, path):
     status, _ = call(seeded, path)
     assert status == 404
@@ -85,7 +88,7 @@ def test_all_details_match_single_detail(seeded):
     """The bulk query the publish step uses must produce exactly what the per-id query does."""
     bulk = list(api.all_establishment_details(seeded))
 
-    assert [d["facility_id"] for d in bulk] == [100, 200, 300]
+    assert [d["facility_id"] for d in bulk] == ["100", "200", "300"]
     for d in bulk:
         assert api.to_json(d) == api.to_json(api.establishment_detail(seeded, d["facility_id"]))
 
@@ -94,9 +97,33 @@ def test_decliners(seeded):
     status, body = call(seeded, "/api/stats/decliners")
 
     assert status == 200
-    assert [d["facility_id"] for d in body["decliners"]] == [100]
+    assert [d["facility_id"] for d in body["decliners"]] == ["100"]
     assert body["decliners"][0]["score_delta"] == -14
     assert body["min_drop"] == 10 and body["window_days"] == 180
+
+
+def test_wcchd_establishment_by_prefixed_id(seeded):
+    from factories import wc_business, wc_envelope, wc_inspection
+
+    load_snapshot(seeded, wc_envelope(
+        [wc_inspection("2025-1124-FFE", day="20260601", score="78", result="IHH")],
+        [wc_business("2025-1124-FFE")],
+        {"2025-1124-FFE": {"lat": 30.51, "lon": -97.68, "zip5": "78664", "by": "census"}},
+    ), "wcchd")
+
+    status, body = call(seeded, "/api/establishments/wc-2025-1124-FFE")
+    assert status == 200
+    assert body["source"] == "wcchd"
+    assert body["history"][0]["result"] == "ihh"
+    _, geo = call(seeded, "/api/establishments")
+    assert "wc-2025-1124-FFE" in {f["id"] for f in geo["features"]}
+
+
+def test_numeric_inspection_ids_sort_numerically_on_the_same_day(conn):
+    load_snapshot(conn, envelope([row(9, day="2026-01-01", score=80), row(10, day="2026-01-01", score=70)]), "t")
+    _, body = call(conn, "/api/establishments/100")
+    assert [h["id"] for h in body["history"]] == ["10", "9"]   # '10' > '9' as numbers, not as text
+    assert body["latest_score"] == 70
 
 
 @pytest.mark.parametrize("path", ["/api", "/api/stats", "/api/nope"])

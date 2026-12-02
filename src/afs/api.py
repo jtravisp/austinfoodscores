@@ -5,7 +5,7 @@ response below to a JSON file in S3, and CloudFront serves /api/* from there.
 So there are no query parameters; the browser filters. The paths are:
 
     /api/establishments                  GeoJSON of every establishment with coordinates
-    /api/establishments/<facility_id>    metrics + inspection history
+    /api/establishments/<facility_id>    metrics + inspection history (ids are text: "12186587", "wc-2025-1124-FFE")
     /api/stats/decliners                 every current decliner, worst drop first
 
 `route()` answers the same paths live from the database, for `afs serve`.
@@ -24,7 +24,8 @@ from psycopg.rows import dict_row
 DECLINER_MIN_DROP = 10
 DECLINER_WINDOW_DAYS = 180
 
-_DETAIL_PATH = re.compile(r"^/api/establishments/(\d+)$")
+# Austin ids are digits; WCCHD ids are "wc-" + a permit id (letters, digits, hyphens).
+_DETAIL_PATH = re.compile(r"^/api/establishments/([A-Za-z0-9-]+)$")
 
 
 # --- queries ----------------------------------------------------------------------------------
@@ -53,11 +54,12 @@ def establishments_geojson(conn: psycopg.Connection) -> dict:
     return {"type": "FeatureCollection", "features": features}
 
 
-_HISTORY_COLUMNS = "id, inspected_on, score, band, process"
-_HISTORY_ORDER = "inspected_on DESC, id DESC"
+_HISTORY_COLUMNS = "id, inspected_on, score, band, process, result"
+# ids are text; Austin's are numbers, so length first keeps them in numeric order.
+_HISTORY_ORDER = "inspected_on DESC, length(id) DESC, id DESC"
 
 
-def establishment_detail(conn: psycopg.Connection, facility_id: int) -> dict | None:
+def establishment_detail(conn: psycopg.Connection, facility_id: str) -> dict | None:
     with conn.cursor(row_factory=dict_row) as cur:
         est = cur.execute(
             "SELECT * FROM establishment_metrics WHERE facility_id = %s", (facility_id,)
@@ -78,7 +80,7 @@ def all_establishment_details(conn: psycopg.Connection) -> Iterator[dict]:
     """
     with conn.cursor(row_factory=dict_row) as cur:
         establishments = cur.execute("SELECT * FROM establishment_metrics ORDER BY facility_id").fetchall()
-        history: dict[int, list[dict]] = {}
+        history: dict[str, list[dict]] = {}
         for r in cur.execute(
             f"SELECT facility_id, {_HISTORY_COLUMNS} FROM inspections ORDER BY facility_id, {_HISTORY_ORDER}"
         ):
@@ -120,7 +122,7 @@ def route(conn: psycopg.Connection, path: str) -> tuple[int, str, dict]:
     if path == "/api/stats/decliners":
         return 200, "application/json", decliners(conn)
     if match := _DETAIL_PATH.match(path):
-        detail = establishment_detail(conn, int(match.group(1)))
+        detail = establishment_detail(conn, match.group(1))
         if detail is not None:
             return 200, "application/json", detail
     return 404, "application/json", {"error": "not found"}

@@ -136,8 +136,16 @@ jobs:
       - run: terraform -chdir=infra/envs/prod init -input=false
       - name: terraform apply (the reviewed plan)
         run: terraform -chdir=infra/envs/prod apply -input=false -no-color tfplan
+      # Retried once: IAM is eventually consistent, so permissions created by this
+      # apply can be denied for a few seconds (it failed the Phase 6 rollout).
+      # Loads are idempotent, so a second run is harmless.
       - name: run the ingest (migrations, load, republish the static API)
-        run: uv run afs remote-ingest --env prod --profile ""
+        run: |
+          uv run afs remote-ingest --env prod --profile "" || {
+            echo "::warning::ingest failed; retrying once in 60 s (IAM propagation?)"
+            sleep 60
+            uv run afs remote-ingest --env prod --profile ""
+          }
 
   site:
     needs: [plan, apply]

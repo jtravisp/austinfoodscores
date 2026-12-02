@@ -91,14 +91,16 @@ def test_to_score_rejects_invalid(raw):
 def test_transform_row_happy_path():
     est, insp = transform_row(raw_row())
 
-    assert est.facility_id == 12393953
+    assert est.facility_id == "12393953"
+    assert est.source == "austin"
     assert est.name == "Hotel Viata"
     assert est.zip5 == "78746"
     assert est.lat == pytest.approx(30.27663)
     assert est.lon == pytest.approx(-97.80201)
 
-    assert insp.id == 1529497
-    assert insp.facility_id == 12393953
+    assert insp.id == "1529497"
+    assert insp.facility_id == "12393953"
+    assert insp.result is None
     assert insp.inspected_on == date(2026, 8, 24)
     assert insp.score == 96
     assert insp.process == "Routine Inspection"
@@ -153,7 +155,7 @@ def test_transform_rows_establishment_comes_from_latest_inspection():
     # Order in the input must not matter.
     for rows in ([old, new], [new, old]):
         result = transform_rows(rows)
-        assert result.establishments[12393953].name == "New Name"
+        assert result.establishments["12393953"].name == "New Name"
         assert len(result.inspections) == 2
 
 
@@ -162,5 +164,5 @@ def test_transform_rows_keeps_coords_from_older_row():
     new = raw_row(inspectionid="2", inspection_date="2026-01-01T00:00:00.000")
     del new["lat"], new["lng"]
 
-    est = transform_rows([old, new]).establishments[12393953]
+    est = transform_rows([old, new]).establishments["12393953"]
     assert est.lat == pytest.approx(30.27663)

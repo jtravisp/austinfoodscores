@@ -259,6 +259,23 @@ function focusMarker(id) {
   map.setView(marker.getLatLng(), Math.max(map.getZoom(), 16));
 }
 
+// Which agency inspected an establishment (the API's `source`).
+const AGENCY = {
+  austin: "Austin Public Health",
+  wcchd: "Williamson County & Cities Health District",
+};
+const NO_COORDS = {
+  austin: "This establishment has no map coordinates in the city's data.",
+  wcchd: "We couldn't place this address on the map.",
+};
+// WCCHD publishes a result per inspection; Austin doesn't (null).
+const RESULT_LABEL = { pass: "Pass", fail: "Fail", ihh: "Closed" };
+const CLOSURE_TITLE = "Closed at the latest inspection for an imminent health hazard (WCCHD's IHH result).";
+
+function latestClosure(history) {
+  return history.length > 0 && history[0].result === "ihh";
+}
+
 function deltaNode(delta) {
   if (delta == null) return el("span", { class: "delta" }, "—");
   if (delta === 0) return el("span", { class: "delta" }, "no change");
@@ -287,7 +304,9 @@ async function showEstablishment(id) {
     el("div", { class: "headline" },
       el("span", { class: `score-badge ${band}`, title: `Latest score: ${BAND_LABEL[band]}` }, e.latest_score ?? "No score"),
       deltaNode(e.score_delta),
+      latestClosure(e.history) ? el("span", { class: "closure", title: CLOSURE_TITLE }, "Closed: health hazard") : null,
     ),
+    el("p", { class: "agency" }, `Inspected by ${AGENCY[e.source] || "unknown agency"}`),
     el("p", { class: "trend" }, trendText(e)),
     el("dl", { class: "facts" },
       el("dt", {}, "Last inspected"),
@@ -298,7 +317,7 @@ async function showEstablishment(id) {
     el("h3", {}, "Score history"),
     scoreChart(e.history),
     historyTable(e.history),
-    e.lat == null ? el("p", { class: "note" }, "This establishment has no map coordinates in the city's data.") : null,
+    e.lat == null ? el("p", { class: "note" }, NO_COORDS[e.source] || NO_COORDS.austin) : null,
   );
   focusMarker(e.facility_id);
 }
@@ -310,7 +329,7 @@ function historyTable(history) {
       el("tr", {},
         el("td", {}, fmtDate(h.inspected_on)),
         el("td", { class: "score" }, h.score ?? "—"),
-        el("td", {}, h.process),
+        el("td", {}, h.process, h.result ? el("span", { class: `result ${h.result}` }, RESULT_LABEL[h.result]) : null),
       ),
     )),
   );
@@ -442,10 +461,10 @@ async function showDecliners() {
 // The hash makes any view linkable and the back button work.
 
 async function route() {
-  const m = location.hash.match(/^#\/establishment\/(\d+)$/);
+  const m = location.hash.match(/^#\/establishment\/([A-Za-z0-9-]+)$/);
   const spot = location.hash.match(/^#\/spot\/(-?[\d.]+),(-?[\d.]+)$/);
   try {
-    if (m) await showEstablishment(Number(m[1]));
+    if (m) await showEstablishment(m[1]);
     else if (spot) showSpot(Number(spot[1]), Number(spot[2]));
     else if (location.hash === "#/decliners") await showDecliners();
     else if (results) {

@@ -6,6 +6,10 @@ output "fetch_function_name" {
   value = module.fetch.function_name
 }
 
+output "fetch_wcchd_function_name" {
+  value = module.fetch_wcchd.function_name
+}
+
 output "load_function_name" {
   value = module.load.function_name
 }

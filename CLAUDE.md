@@ -1,6 +1,6 @@
 # austinfoodscores
 
-Portfolio project: a web map of Travis County food establishments showing each one's latest health inspection score and its trend over time. Built to practice AWS, Terraform, and Python for a cloud engineering assessment.
+Portfolio project: a web map of Travis County and Williamson County food establishments showing each one's latest health inspection score and its trend over time. Built to practice AWS, Terraform, and Python for a cloud engineering assessment.
 
 Product requirements (goals, endpoints, metric definitions, open questions): [`docs/PRD.md`](docs/PRD.md). Keep it in sync when requirements change.
 
@@ -41,10 +41,24 @@ City of Austin Socrata dataset `ecmv-9xxi` ("Food Establishment Inspection Score
 
 Coverage is Travis County, not just Austin. Name prefixes like `PF -`, `LW -`, `BC -`, `VV -` mark other jurisdictions. Includes schools, hospitals, churches, daycares. No category field.
 
+### Williamson County (WCCHD), since Phase 7
+
+Williamson County & Cities Health District inspects Round Rock, Georgetown, Cedar Park, Leander, Hutto, Taylor and unincorporated Williamson County. Pflugerville, including its Williamson side, is inspected by Austin Public Health, so it's in the Austin feed. The research is linked from `docs/PRD.md`, Phase 7.
+
+- Source: one public ZIP, no key, `https://storage.googleapis.com/ehyelp/WCCHD%20Food%20Inspections.zip`. The link on WCCHD's Inspection Scores page ends `.zip1` and is broken. The ZIP holds `businesses.csv` (business_id, name, address, city, state; **no ZIP code, no coordinates**) and `inspections.csv` (business_id, date `YYYYMMDD`, score, result `Pass`/`Fail`/`IHH`, type `Routine`/`Followup`), both UTF-8 with a BOM and CRLF.
+- About 2,200 inspected businesses and 6,800 inspections since 2021-12. The file lists **only currently permitted businesses**, so our database is the only place closed ones keep their history. About 1% of inspections reference a business missing from `businesses.csv`; they're rejected and counted, and the WCCHD reject limit is 3% rather than 1%.
+- Scores are 100 − demerits (fail < 70, as in Austin); Pass/Fail agree with the score. Scores ≤ 0 (junk, down to −532) become NULL. **IHH** (closed for an imminent health hazard) is a separate result, independent of the score; it's stored in `inspections.result`.
+- **No inspection id.** Ours is `wc-<business>-<YYYYMMDD>-<R|F>-<n>`. Business, date and type identify an inspection and survive a corrected score; `n` numbers same-day, same-type repeats (34 in the file) in (score, result) order, so ids don't depend on row order. Which of two same-day repeats counts as "latest" is arbitrary but stable.
+- Business ids are stable permit ids (`2025-1124-FFE`, `RR-1410`); only 2 places changed id, both when re-permitted.
+- Watermark = the ZIP's `Last-Modified`; query = the URL. An unchanged file loads as `skipped`. WCCHD's update frequency is unstated (it was a Monday, 2026-11-23); the weekly run picks up whatever is there.
+- **Geocoding** (`src/afs/geocode.py`) happens in the fetch_wcchd Lambda, which runs outside the VPC. The Census batch geocoder (free, keyless, ~15 s per file) matches ~81%; it misses most highway addresses (IH 35, SH 29, US 183, RM 1431). Amazon Location (Places v2 `Geocode`, `IntendedUse="Storage"`, accepting only `PointAddress`/`InterpolatedAddress`) handles the misses. Both are limited to a bounding box around the county. Results, misses included, are cached in S3 at `geocode/wcchd.json` (locally `data/geocode/wcchd.json`), keyed by normalized street|city. Misses are retried after 30 days, and an Amazon Location error isn't cached, so it's retried next week. The ZIP code comes from the geocoder.
+- Display: names and streets as WCCHD writes them (often upper case); city title-cased; address `"<street>, <City>, TX <zip>"`.
+
 ## Data model (Postgres)
 
-- `establishments(facility_id PK, name, address, zip5, lat, lon, first_seen, last_seen)`
-- `inspections(id PK, facility_id FK, inspected_on, score, process, band)`
+- `establishments(facility_id text PK, source, name, address, zip5, lat, lon, first_seen, last_seen)`
+- `inspections(id text PK, facility_id FK, inspected_on, score, process, result, band)`
+- **IDs are text** (since migration 006). Austin's are its numbers as strings (`"12186587"`), so old links still work; WCCHD's are `wc-` + its permit id. `source` is `austin` or `wcchd`. `result` is WCCHD's `pass`/`fail`/`ihh`, and NULL for Austin. Same-day ordering uses `length(id) DESC, id DESC` so numeric Austin ids keep numeric order.
 - `ingest_runs(id, started_at, finished_at, watermark, query, source_uri, rows_upserted, rows_rejected, reject_samples, status, error)`
 - Derived per-establishment metrics: latest score, trend over last 3 inspections, score delta, count of inspections under 80, days since last inspection. Computed in a **SQL view** (window functions, `regr_slope`), not Python.
 - All upserts idempotent (`INSERT ... ON CONFLICT`). Loading the same file twice must not change row counts.
@@ -54,7 +68,7 @@ Coverage is Travis County, not just Austin. Name prefixes like `PF -`, `LW -`, `
 - Metric definitions (trend dead band ±3, decliner rule) are in `docs/PRD.md`. The view is `establishment_metrics`; `trend_label()` and `austin_today()` are SQL functions. Business dates use America/Chicago, never `CURRENT_DATE` (the DB runs in UTC).
 - psycopg connections use `autocommit=True`; transactions are explicit `with conn.transaction():` blocks.
 - Integration tests use separate `afs_test` / `afs_roles_test` databases (created by the tests) and are skipped if Postgres isn't running.
-- Establishments without coordinates are stored (lat/lon NULL), excluded from map GeoJSON. Upserts must not overwrite known coords with NULL.
+- Establishments without coordinates are stored (lat/lon NULL), excluded from map GeoJSON. Upserts must not overwrite known coords **or ZIP** with NULL (a WCCHD address that fails to geocode one week keeps its point).
 - `first_seen`/`last_seen` are ingest-run dates, not inspection dates.
 
 ## Database access in AWS
@@ -79,6 +93,7 @@ The source rewrites every row on each publish (`:updated_at` is identical across
 - **Load** decides: if a previous run with the same (watermark, query) succeeded, it records a `skipped` run and upserts nothing. `ingest_runs` is the single audit trail.
 - Rejected rows are skipped and recorded, but the run **fails** (loads nothing) if rejects exceed 1% of rows. That catches upstream format changes.
 - Full snapshots also pick up corrections to old rows. Dev uses `--since-days 90`.
+- **WCCHD** has its own fetch (`handlers/fetch_wcchd.py`: download, geocode, write `raw/YYYY-MM-DD/wcchd-HHMMSSZ.json.gz`), loaded by the same load Lambda. `pipeline.TRANSFORMS` picks the transform by the envelope's `dataset`, and `REJECT_LIMITS` sets the per-dataset reject limit. A WCCHD envelope also carries `businesses` (raw rows it references), `geocodes` (`{business_id: {lat, lon, zip5, by}}`) and `geocode_stats`. Locally: `uv run afs fetch-wcchd [--location-profile afs-dev]`, then `uv run afs load <file>`.
 - **Publish** (after every load, even a `skipped` one) renders the read API to static JSON in the data bucket; see Read API.
 - **Backups = the raw archive.** RDS only takes automated backups while the instance is running during its backup window, which it now rarely is. Recovery is replaying every `raw/` snapshot in order (`afs load` each file, oldest first, `--force`): load is idempotent and history-accumulating, so that rebuilds the database. The raw bucket is versioned and never `force_destroy` in prod. Deletion protection and the final snapshot stay on. (Decided 2026-12-01 over weekly manual snapshots.)
 
@@ -90,7 +105,7 @@ SODA3: `POST /api/v3/views/ecmv-9xxi/query.json` with `{"query", "page": {"pageN
 
 Since Phase 6 (2026-12) the database runs ~15 minutes a week and the public API is static files. afs-prod went from ~$15.50/mo (an always-on db.t4g.micro was ~$11.50 of it) to ~$4/mo. The data only changes weekly, so precomputing every response is both cheaper and faster than querying per request.
 
-- EventBridge Scheduler (weekly, prod only) → **ingest state machine** (Step Functions, standard): wake RDS → **migrate Lambda** → **fetch Lambda** (outside VPC; pulls Socrata, writes `s3://.../raw/YYYY-MM-DD/...`) → **load Lambda** (in VPC; cleans, transforms, upserts) → **publish Lambda** (in VPC; writes every API response as JSON to the data bucket) → CloudFront invalidation of `/api/*` → stop RDS. Any failure also stops RDS. The in-VPC Lambdas reach S3 via the gateway endpoint and RDS via IAM database auth; the state machine makes the RDS and CloudFront API calls, which the VPC can't reach.
+- EventBridge Scheduler (weekly, prod only) → **ingest state machine** (Step Functions, standard): wake RDS → **migrate Lambda** → **fetch Lambda** (outside VPC; pulls Socrata, writes `s3://.../raw/YYYY-MM-DD/...`) → **load Lambda** (in VPC; cleans, transforms, upserts) → **fetch_wcchd Lambda** (outside VPC; WCCHD's ZIP, geocoded) → load Lambda again → **publish Lambda** (in VPC; writes every API response as JSON to the data bucket) → CloudFront invalidation of `/api/*` → stop RDS. Any failure also stops RDS. A WCCHD failure is caught so Austin's data still publishes; the execution then ends failed (`CheckWcchd`), so the alarm fires. The in-VPC Lambdas reach S3 via the gateway endpoint and RDS via IAM database auth; the state machine makes the RDS and CloudFront API calls, which the VPC can't reach.
 - A daily **sleep state machine** stops the database if it's running (safety net).
 - Frontend: plain HTML/JS, Leaflet + OSM tiles + leaflet.markercluster, on S3 + CloudFront (OAC). One distribution serves `/*` from the site bucket and `/api/*` from the data bucket (see Hosting and DNS). **No CORS:** same origin.
 - Prod: deletion protection, CloudWatch alarms → SNS, VPC flow logs. Backups: see Ingest strategy.
@@ -159,14 +174,14 @@ Modeled on ncoer.travispollard.com (`../armybandncoer/infra/dns` and `infra/prod
 - `network`: see above.
 - `database`: RDS, subnet/parameter groups, migrate Lambda. Outputs `connection_env` (DB_HOST/PORT/NAME) and `dbuser_arn_prefix` for other modules' IAM policies, plus `identifier`, `arn`, `migrate_function_arn` for the state machines.
 - `lambda_function`: helper used for every Lambda. It creates the function plus its own IAM role and log group (14-day retention). Inputs: optional `vpc`, optional `policy_json`. All functions share `build/lambda.zip` and differ only by `handler`.
-- `ingest`: raw bucket `afs-<env>-raw-<account_id>` (versioned, TLS-only; `force_destroy` in dev). It holds the fetch Lambda (outside the VPC; `ssm:GetParameter` on the token, `s3:PutObject` on `raw/*`), the load Lambda (in the VPC; `s3:GetObject` on `raw/*`, `rds-db:connect` as afs_loader), the publish Lambda (in the VPC, 1024 MB, 300 s; `s3:PutObject` on the data bucket's `api/*`, `rds-db:connect` as afs_reader), and in `state_machines.tf` the **ingest** and **sleep** state machines, each with its own least-privilege role. With `schedule_enabled`: EventBridge Scheduler runs ingest Wednesdays 07:00 and sleep daily 03:00 (America/Chicago). The dev settings are `since_days = 90` and no schedules; run `uv run afs remote-ingest --env dev`. There is no S3 notification any more: the state machine passes fetch's `{bucket, key}` to load (which still accepts an S3 event, for a manual replay).
+- `ingest`: raw bucket `afs-<env>-raw-<account_id>` (versioned, TLS-only; `force_destroy` in dev). It holds the fetch Lambda (outside the VPC; `ssm:GetParameter` on the token, `s3:PutObject` on `raw/*`), the fetch_wcchd Lambda (outside the VPC, 300 s; `s3:PutObject` on `raw/*` and `geocode/*`, `s3:GetObject` and prefix-scoped `s3:ListBucket` on `geocode/*` so a missing cache is a 404 rather than a 403, and `geo-places:Geocode` on `arn:aws:geo-places:<region>::provider/default`), the load Lambda (in the VPC; `s3:GetObject` on `raw/*`, `rds-db:connect` as afs_loader), the publish Lambda (in the VPC, 1024 MB, 300 s; `s3:PutObject` on the data bucket's `api/*`, `rds-db:connect` as afs_reader), and in `state_machines.tf` the **ingest** and **sleep** state machines, each with its own least-privilege role. With `schedule_enabled`: EventBridge Scheduler runs ingest Wednesdays 07:00 and sleep daily 03:00 (America/Chicago). The dev settings are `since_days = 90` and no schedules; run `uv run afs remote-ingest --env dev`. There is no S3 notification any more: the state machine passes fetch's `{bucket, key}` to load (which still accepts an S3 event, for a manual replay).
 - Gotcha: Step Functions `aws-sdk:` integrations use the Java SDK v2 spelling of fields: `DbInstanceIdentifier`, `DbInstances[0].DbInstanceStatus`, error `Rds.InvalidDbInstanceStateException` (not `DBInstance...`). A whole-execution timeout skips `Catch`, so it can't stop the DB; the sleep machine covers that. `aws stepfunctions validate-state-machine-definition` checks the ASL but not SDK field names.
 - Gotcha (Phase 6 rollout): when a resource and the reference to it are removed together, Terraform may destroy it *before* updating the resource that used it. CloudFront refused to delete the old `/api/*` cache policy while the distribution still used it (`CachePolicyInUse`), and the apply stopped halfway with API Gateway already gone (`/api/*` 502). Fix: a `removed { lifecycle { destroy = false } }` block, then delete it by hand after the apply (done 2026-12-01). Next time, move the reference in one apply and delete the resource in a later one.
-- Gotcha: IAM is eventually consistent. A role policy created in the same apply can be denied for a few seconds: the post-apply `remote-ingest` failed `rds:DescribeDBInstances` (403) and succeeded when re-run a minute later. Recovery: re-run the ingest (`afs remote-ingest` or `aws stepfunctions start-execution`); if the apply job failed, also run `deploy.yml` via workflow_dispatch to ship the site (its plan finds no changes, so no approval is needed).
+- Gotcha: IAM is eventually consistent. A role policy created in the same apply can be denied for a few seconds: the post-apply `remote-ingest` failed `rds:DescribeDBInstances` (403) and succeeded when re-run a minute later. Recovery: re-run the ingest (`afs remote-ingest` or `aws stepfunctions start-execution`); if the apply job failed, also run `deploy.yml` via workflow_dispatch to ship the site (its plan finds no changes, so no approval is needed). Since Phase 7, `deploy.yml` retries the post-apply ingest once after 60 s.
 - Gotcha: static RDS parameters (e.g. `rds.force_ssl`) need `apply_method = "pending-reboot"` in config, or every plan shows a diff.
 - `frontend`: site bucket, data bucket, one OAC for both, CloudFront (`/*` → site, `/api/*` → data), response headers policy (CSP from `infra/modules/frontend/csp.txt`). Outputs the data bucket and distribution id/ARN for the ingest module. Optional `domain` input: when set (prod), it also creates the ACM cert, aliases, and Route 53 records in the delegated zone. There's no `custom_error_response`: it would apply to `/api/*` too and turn an unknown establishment's 404 into HTML.
 - `infra/dns`: see Hosting and DNS.
-- `monitoring` (prod): SNS topic + email subscription. Alarms: Lambda `Errors` for migrate/fetch/load/publish, Step Functions `ExecutionsFailed`/`ExecutionsTimedOut` for ingest, Scheduler `TargetErrorCount`, RDS CPU >80% for 15 min, `FreeStorageSpace` <2 GB. Missing data always counts as not breaching (a stopped DB reports nothing).
+- `monitoring` (prod): SNS topic + email subscription. Alarms: Lambda `Errors` for migrate/fetch/fetch_wcchd/load/publish, Step Functions `ExecutionsFailed`/`ExecutionsTimedOut` for ingest, Scheduler `TargetErrorCount`, RDS CPU >80% for 15 min, `FreeStorageSpace` <2 GB. Missing data always counts as not breaching (a stopped DB reports nothing).
 
 ## Frontend
 
@@ -180,7 +195,7 @@ Modeled on ncoer.travispollard.com (`../armybandncoer/infra/dns` and `infra/prod
 - Testing gotcha: the Chrome automation tab is often `document.hidden`. Hidden tabs don't run `requestAnimationFrame`, so Leaflet's **animated** zooms (`zoomToBounds`, `fitBounds`, `flyTo`) never finish there and screenshots time out; it looks like a click bug but isn't. Set `map._zoomAnimated = false` in the test tab (the `zoomAnimation` option is cached at init), or test in a visible window. Screenshot coordinates are scaled (1512 px frame vs the CSS viewport); convert before clicking.
 - Frontend unit tests: `node --test frontend/*.test.mjs` (Node's built-in runner, no npm; pass files, not the directory: Node 22 treats a directory argument as a file), also run in CI's `test.yml`. `*.test.*` files are excluded from site deploys.
 - Clusters are **donuts** showing the band mix (inline SVG built only from computed numbers; colors via CSS classes). "Worst band wins" made the city look mostly failing.
-- Side panel (a bottom sheet under 720px) shows an establishment's detail (badge, delta, trend text, facts, hand-built SVG chart, history table) or the Decliners list. Hash routes are `#/establishment/<id>` and `#/decliners`, so views are linkable and work with the back button.
+- Side panel (a bottom sheet under 720px) shows an establishment's detail (badge, delta, a "Closed: health hazard" badge when the latest WCCHD result is IHH, "Inspected by <agency>" from `source`, trend text, facts, hand-built SVG chart, history table with WCCHD's Pass/Fail/Closed per inspection) or the Decliners list. Hash routes are `#/establishment/<id>` (ids are text: digits, or `wc-…`) and `#/decliners`, so views are linkable and work with the back button.
 - **XSS rule:** API data is inserted only via `textContent`/`setAttribute` (the `el()` helper), never `innerHTML`. Exception: cluster icon HTML, which contains only numbers.
 - **CSP** (`infra/modules/frontend/csp.txt`, the single source for CloudFront and `afs serve`): `script-src 'self'`, `style-src 'self'` (no inline `style` attributes; setting `element.style` from JS is fine), `img-src 'self' data: https://tile.openstreetmap.org`, `connect-src 'self'`, `frame-ancestors 'none'`. No `upgrade-insecure-requests`: CloudFront already redirects to HTTPS, and the directive breaks `http://localhost`.
 - Dates from the API are `YYYY-MM-DD`; parse them as local dates (`parseDate` in `data.js`), never `new Date(iso)` (that's UTC midnight, the previous evening in Austin).
@@ -190,8 +205,8 @@ Modeled on ncoer.travispollard.com (`../armybandncoer/infra/dns` and `infra/prod
 
 ## Read API
 
-- **Static** (Phase 6). Three paths, no query parameters (details in `docs/PRD.md`): `/api/establishments` (GeoJSON of everything with coordinates), `/api/establishments/<facility_id>` (metrics + history; 404 if unknown), `/api/stats/decliners` (every current decliner, worst first). Each is an S3 object whose key is the path minus the leading slash.
-- `src/afs/api.py` holds the queries; `src/afs/publish.py` (`build(conn)` → `File(key, content_type, body)`) renders them; `handlers/publish.py` uploads with 32 threads (~6.5k files, ~6.7 MB, a few seconds). `api.all_establishment_details()` builds every detail in two queries; a test pins it to the per-id query's output.
+- **Static** (Phase 6). Three paths, no query parameters (details in `docs/PRD.md`): `/api/establishments` (GeoJSON of everything with coordinates), `/api/establishments/<facility_id>` (metrics + `source` + history with `result`; ids match `[A-Za-z0-9-]+`; 404 if unknown), `/api/stats/decliners` (every current decliner, worst first). Each is an S3 object whose key is the path minus the leading slash.
+- `src/afs/api.py` holds the queries; `src/afs/publish.py` (`build(conn)` → `File(key, content_type, body)`) renders them; `handlers/publish.py` uploads with 32 threads (~8.7k files with Williamson County, a few seconds). `api.all_establishment_details()` builds every detail in two queries; a test pins it to the per-id query's output.
 - Every file is rewritten each run (no diffing): ~6.5k PUTs/week ≈ 3¢/month, and a shape change reaches every file.
 - `api.route(conn, path)` answers the same paths live, for `uv run afs serve` (local, **port 8001**; 8080 is taken by qBittorrent on the dev machine). A test asserts each published file equals `route()` for its path. `uv run afs publish` renders from the local DB and reports counts/sizes (it can't write a directory: `api/establishments` is both a key and a prefix, which S3 allows and a filesystem doesn't).
 - No server-side compression needed: CloudFront compresses S3 objects (`compress = true`), but **only content types on its list**. `application/geo+json` isn't (verified in dev: same bytes, gzipped as `application/json`, not as `geo+json`), so every file, the GeoJSON included, is published as `application/json`. The full map is ~1.9 MB raw.
@@ -212,6 +227,8 @@ Modeled on ncoer.travispollard.com (`../armybandncoer/infra/dns` and `infra/prod
 docker-compose.yml, pyproject.toml, uv.lock
 src/afs/transform.py   pure cleaning: raw row -> Establishment/Inspection
 src/afs/socrata.py     stdlib-only API client (injectable transport for tests)
+src/afs/wcchd.py       Williamson County (WCCHD) ZIP: download, parse, transform (ids, scores, IHH)
+src/afs/geocode.py     Census batch geocoder + Amazon Location fallback, with a cache
 src/afs/snapshot.py    raw file format shared by fetch and load
 src/afs/pipeline.py    orchestration shared by CLI and Lambda; storage left to caller
 src/afs/db.py          connections (local DSN or IAM), migrations, role bootstrap, upserts
@@ -220,8 +237,8 @@ src/afs/migrations/NNN_*.sql   numbered, append-only; applied by db.migrate()
 src/afs/api.py         read API: queries, GeoJSON shaping, route(path) for afs serve
 src/afs/publish.py     renders the read API to static files (storage left to caller)
 src/afs/remote.py      wake/stop the RDS instance, run Step Functions executions (CLI helpers)
-src/afs/handlers/      Lambda entry points: migrate, fetch, load, publish
-src/afs/cli.py         `uv run afs migrate|fetch|load|publish|serve|remote-migrate|remote-ingest|remote-db`
+src/afs/handlers/      Lambda entry points: migrate, fetch, fetch_wcchd, load, publish
+src/afs/cli.py         `uv run afs migrate|fetch|fetch-wcchd|load|publish|serve|remote-migrate|remote-ingest|remote-db`
 scripts/build_lambda.py, scripts/deploy_site.py
 tests/                 pytest (unit + integration against docker Postgres)
 frontend/              index.html, styles.css, app.js, search.js, data.js, vendor/ (Leaflet, markercluster)
@@ -237,6 +254,7 @@ infra/bootstrap/{dev,prod}, infra/dns, infra/modules/*, infra/envs/{dev,prod}
 4. ✅ Frontend (dev, verified 2026-10-09) and DNS delegation for austinfood.travispollard.com.
 5. ✅ Prod (live 2026-10-09 at austinfood.travispollard.com) + CI/CD. The first pipeline deploy was approved and succeeded 2026-10-09, and dev was destroyed via `dev.yml` (61 resources).
 6. ✅ Cost: static `/api/*` from S3 + RDS stopped between weekly ingests (Step Functions). Deployed 2026-12-01 (PRs #7, #8); first prod ingest 60 s, DB stopped after. Still to confirm: the first scheduled Wednesday run, and afs-prod ≈ $4/mo on the December bill (from ~$15.50).
+7. 🚧 Williamson County (WCCHD) on the same map: second source, text ids, geocoding, agency label, IHH badge. Branch `phase7-williamson`, started 2026-12-02. Verified locally against the real file (2,223 establishments, 6,712 inspections, 1,793 geocoded by Census alone).
 
 ## Related repos
 

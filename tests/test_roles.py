@@ -57,10 +57,10 @@ def test_migrator_owns_the_schema(roles_db):
 def test_loader_can_write_but_not_delete(roles_db):
     with as_role(roles_db, "afs_loader") as conn:
         conn.execute(
-            "INSERT INTO establishments (facility_id, name, first_seen, last_seen) "
-            "VALUES (1, 'x', '2026-01-01', '2026-01-01')"
+            "INSERT INTO establishments (facility_id, source, name, first_seen, last_seen) "
+            "VALUES ('1', 'austin', 'x', '2026-01-01', '2026-01-01')"
         )
-        conn.execute("UPDATE establishments SET name = 'y' WHERE facility_id = 1")
+        conn.execute("UPDATE establishments SET name = 'y' WHERE facility_id = '1'")
         conn.execute("INSERT INTO ingest_runs DEFAULT VALUES")  # needs the identity sequence
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("DELETE FROM establishments")
