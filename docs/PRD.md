@@ -106,6 +106,46 @@ Snapshot as of 2026-10-08: trend is stable for 2,987 establishments, declining f
 | Testability | Cleaning, transform, and metric logic are pure functions with pytest coverage. |
 | Reproducibility | All AWS resources are Terraform-managed (except the Organization, accounts, and Identity Center). |
 
+## Phase 7 plan: Williamson County (planned 2026-12-01)
+
+Add Round Rock, Georgetown, Cedar Park, Leander, Hutto, Taylor and unincorporated Williamson County. Research: [Williamson County Food Inspection Data Sources](https://claude.ai/artifact/XYkdNgB4UX4WkqVG518Pop).
+
+**Source.** Williamson County & Cities Health District (WCCHD) inspects all six cities. It publishes a public ZIP (no key) at `https://storage.googleapis.com/ehyelp/WCCHD%20Food%20Inspections.zip`. The link on its Inspection Scores page (`…zip1`) is broken. Pflugerville, including its Williamson side, stays in the Austin feed (APH inspects it by interlocal agreement). The other routes (the Quickbase portal, records requests, the DSHS food-truck database) are not usable for weekly ingest.
+
+**Profile of the 2026-11-23 file:**
+- `businesses.csv` (id, name, address, city, state; no ZIP, no coordinates) and `inspections.csv` (business_id, date `YYYYMMDD`, score, result `Pass`/`Fail`/`IHH`, type `Routine`/`Followup`), UTF-8 with BOM, CRLF.
+- 12,592 businesses, of which 2,223 have inspections. The rest are mostly temporary-event, market and mobile permits that were never inspected.
+- 6,781 inspections, 2021-12-14 to 2026-11-20. 69 reference unknown businesses.
+- **Only currently permitted businesses are listed.** Just 10 have a latest inspection before 2024. Our accumulated history keeps closed places.
+- **Business IDs are stable.** Only 2 places changed ID, both on a re-permit.
+- **No inspection ID.** 34 business+date pairs have more than one inspection, sometimes with different scores.
+- **Scores are 100-point (100 − demerits); fail is below 70.** Pass/Fail agree with the score exactly. 11 scores are ≤ 0 (down to −532): junk. IHH (imminent health hazard closure) is independent of score (42 of 62 scored ≥ 70).
+- **Geocoding:** the Census batch geocoder (free, ~13 s for the file) matched 81% (1,796), and supplies the ZIP. 19% (~430) are no-match or tie, mostly highway addresses (IH 35, SH 29, US 183, RM 1431); cleaning them up recovered only 3.
+- **Overlap with the Austin feed is negligible.** 45 Austin establishments have Williamson addresses (Lakeline Mall; Round Rock-addressed Pflugerville sites). WCCHD's entries at those addresses are market or mobile permits with no inspections.
+
+**Decisions (owner, 2026-12-01):**
+- **IDs:** Austin IDs stay as they are, so shared links don't break. WCCHD establishments are `wc-<permit id>` (e.g. `wc-2025-1124-FFE`). The database key becomes (source, source_id).
+- **Geocoding:** the Census geocoder first, then Amazon Location Service for misses. Results are cached, so only new addresses are geocoded each week.
+- **Presentation:** one map with the same filters. Each detail view names the inspecting agency, and the site describes itself as covering the Austin area.
+
+**Build outline:**
+1. **Fetch.** A `fetch_wcchd` Lambda, outside the VPC because the load Lambda can't reach the internet, added to the ingest state machine.
+   - It skips the run when the ZIP's ETag is unchanged.
+   - It geocodes only addresses missing from an S3 geocode cache.
+   - It writes a raw snapshot (the ZIP's rows plus coordinates) under `raw/wcchd/`.
+2. **Migration.**
+   - Add `source` and `source_id` to establishments, and a `result` column to inspections (IHH).
+   - Inspection key for WCCHD: a hash of (business_id, date, type, score, result) plus an occurrence counter for exact repeats.
+   - Treat scores ≤ 0 as NULL, as with Austin's zeros. Skip orphan inspections and count them as rejects.
+3. **Load and metrics.** The same idempotent upserts and the same `establishment_metrics` view. Routine and Followup count the same way for both sources.
+4. **Publish and frontend.**
+   - The `wc-` IDs need the API path regex and S3 keys widened.
+   - Show the agency on the detail view and an IHH closure badge.
+   - The ZIP filter uses the geocoder's ZIP.
+5. **Docs and tests.** Fixtures from a slice of the real file. Update this PRD (goal 1 becomes Travis + Williamson) and CLAUDE.md.
+
+**Owner action:** email WCCHD (eh@wilco.org, from the feed's `feed_info.xlsx`). Report the broken `.zip1` link, ask how often the file refreshes, and ask whether reusing it with attribution is fine.
+
 ## Milestones
 
 | Phase | Deliverable | Done when |
@@ -116,7 +156,10 @@ Snapshot as of 2026-10-08: trend is stable for 2,987 establishments, declining f
 | 4 | Frontend | Map served from CloudFront (S3 + `/api/*` on one distribution) in dev; DNS delegation for austinfood.travispollard.com in place |
 | 5 | Prod + CI | Prod live at https://austinfood.travispollard.com (✅ 2026-10-09); PR shows plans; an approved merge applies the reviewed prod plan; dev on demand; weekly ingest running |
 | 6 | Cost | `/api/*` served as static files from S3; RDS stopped except during the weekly ingest; API Gateway removed; afs-prod ≈ $4/mo, verified on the AWS bill |
+| 7 | Williamson County | WCCHD establishments on the prod map with history, agency labeled, ≥ 95% geocoded; weekly ingest covers both sources |
 
 ## Open questions
 
-- None currently. (Resolved: database setup uses an RDS-managed master secret that the invoker passes to an in-VPC migrate Lambda. See CLAUDE.md, "Database access in AWS".)
+- Phase 7: how often WCCHD refreshes its ZIP, and whether its terms allow reuse (owner to ask WCCHD).
+- Phase 7: Amazon Location Service terms for *storing* geocode results (the `Storage` intended use) and their price. Check before building the fallback.
+- (Resolved: database setup uses an RDS-managed master secret that the invoker passes to an in-VPC migrate Lambda. See CLAUDE.md, "Database access in AWS".)
