@@ -228,6 +228,17 @@ data "aws_cloudfront_cache_policy" "static" {
   name = "Managed-CachingOptimized"
 }
 
+# The old API Gateway cache policy (Phase 3-5). Terraform tried to delete it
+# before moving /api/* off it, and CloudFront refused (CachePolicyInUse), so
+# the Phase 6 apply stopped halfway. Forget it instead of deleting it; once the
+# distribution no longer uses it, delete afs-prod-api by hand (it costs nothing).
+removed {
+  from = aws_cloudfront_cache_policy.api
+  lifecycle {
+    destroy = false
+  }
+}
+
 # Security headers + our CSP. The CSP text is shared with `afs serve`, so a
 # violation shows up locally before it ships.
 resource "aws_cloudfront_response_headers_policy" "this" {
