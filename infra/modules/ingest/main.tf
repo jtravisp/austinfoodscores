@@ -1,5 +1,6 @@
 # Ingest pipeline, run by the ingest state machine (state_machines.tf):
 #   wake RDS -> migrate -> fetch Lambda (outside VPC) -> S3 raw/ -> load Lambda (VPC) -> RDS
+#            -> fetch_wcchd Lambda (outside VPC; Williamson County, geocoded) -> load Lambda again
 #            -> publish Lambda (VPC) -> S3 data bucket -> invalidate CloudFront /api/* -> stop RDS
 # The database only runs during this (~15 minutes a week); the site reads the published files.
 
@@ -103,6 +104,57 @@ module "fetch" {
         Effect   = "Allow"
         Action   = "s3:PutObject"
         Resource = "${aws_s3_bucket.raw.arn}/raw/*"
+      },
+    ]
+  })
+}
+
+# --- fetch_wcchd Lambda (outside the VPC: the Williamson County ZIP and geocoders) --------------
+#
+# Downloads WCCHD's public ZIP, geocodes new addresses (Census batch geocoder,
+# then Amazon Location for misses), and writes a raw snapshot like the Austin
+# fetch does. Geocodes are cached in this bucket at geocode/wcchd.json, so a
+# weekly run only looks up addresses it hasn't seen. The first run geocodes
+# ~1,900 addresses (~15 s Census + ~400 Amazon Location calls), hence 300 s.
+
+module "fetch_wcchd" {
+  source = "../lambda_function"
+
+  name        = "${var.name}-fetch-wcchd"
+  handler     = "afs.handlers.fetch_wcchd.handler"
+  zip_path    = var.lambda_zip
+  timeout     = 300
+  memory_size = 512
+
+  environment = { RAW_BUCKET = aws_s3_bucket.raw.bucket }
+
+  policy_json = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "s3:PutObject"
+        Resource = ["${aws_s3_bucket.raw.arn}/raw/*", "${aws_s3_bucket.raw.arn}/geocode/*"]
+      },
+      {
+        Effect   = "Allow"
+        Action   = "s3:GetObject"
+        Resource = "${aws_s3_bucket.raw.arn}/geocode/*"
+      },
+      # Without ListBucket, S3 answers a missing key (the first run's cache) with
+      # 403 instead of 404, which boto3 can't tell apart from a real denial.
+      {
+        Effect    = "Allow"
+        Action    = "s3:ListBucket"
+        Resource  = aws_s3_bucket.raw.arn
+        Condition = { StringLike = { "s3:prefix" = ["geocode/*"] } }
+      },
+      # Amazon Location Places v2 needs no resource of our own: the "provider"
+      # ARN is AWS's. Called with IntendedUse=Storage (we keep the results).
+      {
+        Effect   = "Allow"
+        Action   = "geo-places:Geocode"
+        Resource = "arn:aws:geo-places:${local.region}::provider/default"
       },
     ]
   })

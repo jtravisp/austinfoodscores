@@ -28,6 +28,33 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     print(f"wrote {path}: {envelope['row_count']} rows, {len(data) / 1e6:.1f} MB, watermark {envelope['watermark']}")
 
 
+def cmd_fetch_wcchd(args: argparse.Namespace) -> None:
+    """WCCHD's ZIP -> data/raw/.../wcchd-*.json.gz, geocoded; cache in data/geocode/wcchd.json."""
+    import json
+
+    out = Path(args.out)
+    cache_path = out / "geocode" / "wcchd.json"
+    cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+    location_client = None
+    if args.location_profile:
+        import boto3
+
+        location_client = boto3.Session(profile_name=args.location_profile, region_name="us-east-1").client("geo-places")
+
+    key, data, envelope = pipeline.fetch_wcchd_snapshot(cache, location_client=location_client)
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_bytes(json.dumps(cache, sort_keys=True, indent=1).encode())
+    path = out / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    mapped = len(envelope["geocodes"])
+    print(
+        f"wrote {path}: {envelope['row_count']} inspections, {len(envelope['businesses'])} businesses "
+        f"({mapped} geocoded), watermark {envelope['watermark']}"
+    )
+
+
 def cmd_load(args: argparse.Namespace) -> None:
     path = Path(args.path)
     envelope = snapshot.decode(path.read_bytes())
@@ -86,7 +113,7 @@ def _state_machine_arn(session, env: str) -> str:
 
 
 def cmd_remote_ingest(args: argparse.Namespace) -> None:
-    """Run the ingest state machine: wake DB, migrate, fetch, load, publish, invalidate, stop DB."""
+    """Run the ingest state machine: wake DB, migrate, fetch + load both sources, publish, invalidate, stop DB."""
     import boto3
 
     from afs import remote
@@ -205,6 +232,14 @@ def main() -> None:
     fetch.add_argument("--since-days", type=int, help="only inspections from the last N days (dev uses 90)")
     fetch.add_argument("--out", default="data", help="output root (default: data)")
     fetch.set_defaults(func=cmd_fetch)
+
+    fwc = sub.add_parser("fetch-wcchd", help="pull Williamson County (WCCHD) scores into data/raw/, geocoded")
+    fwc.add_argument("--out", default="data", help="output root (default: data)")
+    fwc.add_argument(
+        "--location-profile",
+        help="AWS profile for the Amazon Location fallback (e.g. afs-dev); without it, Census misses stay unmapped",
+    )
+    fwc.set_defaults(func=cmd_fetch_wcchd)
 
     load = sub.add_parser("load", help="load a snapshot file into the database")
     load.add_argument("path", help="a data/raw/.../*.json.gz snapshot")

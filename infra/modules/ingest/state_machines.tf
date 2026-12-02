@@ -3,8 +3,10 @@
 # ingest (weekly, or `afs remote-ingest`; also run by CI after a prod apply):
 #
 #   InitWake -> DescribeDb -> [stopped] StartDb -> WaitForDb -> CountWait -> DescribeDb ... -> [available]
-#   -> Migrate -> Fetch -> Load -> Publish -> Invalidate -> StopDb -> Done
-#   Any step from Migrate on fails -> StopDbAfterFailure -> Failed (so a failure never leaves it running)
+#   -> Migrate -> Fetch -> Load -> FetchWcchd -> LoadWcchd -> Publish -> Invalidate -> StopDb -> CheckWcchd -> Done
+#   Any step from Migrate on fails -> StopDbAfterFailure -> Failed (so a failure never leaves it running),
+#   except the Williamson County steps: their failure is caught, Austin's data is still published,
+#   and CheckWcchd fails the execution at the end (so the alarm fires).
 #
 # sleep (daily safety net): DescribeDb -> [available] StopDb, otherwise nothing.
 #
@@ -42,6 +44,12 @@ locals {
     ErrorEquals = ["States.ALL"]
     ResultPath  = "$.error"
     Next        = "StopDbAfterFailure"
+  }]
+
+  wcchd_failure = [{
+    ErrorEquals = ["States.ALL"]
+    ResultPath  = "$.wcchd_error"
+    Next        = "Publish"
   }]
 
   # A stopped db.t4g.micro takes ~5-10 minutes to start; give up after 30.
@@ -129,6 +137,31 @@ locals {
         ResultPath     = "$.load"
         Retry          = [local.lambda_retry, local.db_connect_retry]
         Catch          = local.on_failure
+        Next           = "FetchWcchd"
+      }
+
+      # Williamson County (WCCHD). A failure here mustn't hold back Austin's
+      # data, so it's caught into $.wcchd_error and the run carries on to
+      # Publish; CheckWcchd then fails the execution after the DB is stopped,
+      # so the ingest alarm still fires.
+      FetchWcchd = {
+        Type           = "Task"
+        Resource       = "arn:aws:states:::lambda:invoke"
+        Parameters     = { FunctionName = module.fetch_wcchd.arn, Payload = {} }
+        ResultSelector = { "bucket.$" = "$.Payload.bucket", "key.$" = "$.Payload.key" }
+        ResultPath     = "$.wcchd_snapshot"
+        Retry          = [local.lambda_retry, { ErrorEquals = ["States.TaskFailed"], IntervalSeconds = 60, MaxAttempts = 1 }]
+        Catch          = local.wcchd_failure
+        Next           = "LoadWcchd"
+      }
+      LoadWcchd = {
+        Type           = "Task"
+        Resource       = "arn:aws:states:::lambda:invoke"
+        Parameters     = { FunctionName = module.load.arn, "Payload.$" = "$.wcchd_snapshot" }
+        ResultSelector = { "runs.$" = "$.Payload" }
+        ResultPath     = "$.wcchd_load"
+        Retry          = [local.lambda_retry, local.db_connect_retry]
+        Catch          = local.wcchd_failure
         Next           = "Publish"
       }
       # Runs even when the load was 'skipped': the decliner window moves with the
@@ -165,7 +198,17 @@ locals {
         Parameters = { DbInstanceIdentifier = var.db_identifier }
         ResultPath = null
         Retry      = [local.stop_retry]
-        Next       = "Done"
+        Next       = "CheckWcchd"
+      }
+      CheckWcchd = {
+        Type    = "Choice"
+        Choices = [{ Variable = "$.wcchd_error", IsPresent = true, Next = "WcchdFailed" }]
+        Default = "Done"
+      }
+      WcchdFailed = {
+        Type      = "Fail"
+        ErrorPath = "$.wcchd_error.Error"
+        CausePath = "$.wcchd_error.Cause"
       }
       Done = { Type = "Succeed" }
 
@@ -248,7 +291,7 @@ resource "aws_iam_role_policy" "ingest" {
       {
         Effect   = "Allow"
         Action   = "lambda:InvokeFunction"
-        Resource = [var.migrate_function_arn, module.fetch.arn, module.load.arn, module.publish.arn]
+        Resource = [var.migrate_function_arn, module.fetch.arn, module.fetch_wcchd.arn, module.load.arn, module.publish.arn]
       },
       {
         Effect   = "Allow"

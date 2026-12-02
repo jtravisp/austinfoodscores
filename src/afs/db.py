@@ -151,15 +151,16 @@ def finish_run(
 
 # seen_on is the snapshot's fetch date. first_seen only moves earlier and
 # last_seen only moves later, so replaying an old snapshot can't shrink the
-# window. Known coordinates are never replaced by NULL. Other fields take the
+# window. Known coordinates and ZIPs are never replaced by NULL (a WCCHD
+# address that fails to geocode one week keeps last week's point). Other fields take the
 # most recently loaded value, so replay archived snapshots in date order.
 _UPSERT_ESTABLISHMENT = """
-    INSERT INTO establishments AS e (facility_id, name, address, zip5, lat, lon, first_seen, last_seen)
-    VALUES (%(facility_id)s, %(name)s, %(address)s, %(zip5)s, %(lat)s, %(lon)s, %(seen_on)s, %(seen_on)s)
+    INSERT INTO establishments AS e (facility_id, source, name, address, zip5, lat, lon, first_seen, last_seen)
+    VALUES (%(facility_id)s, %(source)s, %(name)s, %(address)s, %(zip5)s, %(lat)s, %(lon)s, %(seen_on)s, %(seen_on)s)
     ON CONFLICT (facility_id) DO UPDATE SET
         name       = EXCLUDED.name,
         address    = EXCLUDED.address,
-        zip5       = EXCLUDED.zip5,
+        zip5       = coalesce(EXCLUDED.zip5, e.zip5),
         lat        = coalesce(EXCLUDED.lat, e.lat),
         lon        = coalesce(EXCLUDED.lon, e.lon),
         first_seen = least(e.first_seen, EXCLUDED.first_seen),
@@ -170,15 +171,16 @@ _UPSERT_ESTABLISHMENT = """
 # affected-row count means "new or actually changed", and unchanged rows
 # aren't rewritten (no dead tuples, no WAL churn).
 _UPSERT_INSPECTION = """
-    INSERT INTO inspections AS i (id, facility_id, inspected_on, score, process)
-    VALUES (%(id)s, %(facility_id)s, %(inspected_on)s, %(score)s, %(process)s)
+    INSERT INTO inspections AS i (id, facility_id, inspected_on, score, process, result)
+    VALUES (%(id)s, %(facility_id)s, %(inspected_on)s, %(score)s, %(process)s, %(result)s)
     ON CONFLICT (id) DO UPDATE SET
         facility_id  = EXCLUDED.facility_id,
         inspected_on = EXCLUDED.inspected_on,
         score        = EXCLUDED.score,
-        process      = EXCLUDED.process
-    WHERE (i.facility_id, i.inspected_on, i.score, i.process)
-          IS DISTINCT FROM (EXCLUDED.facility_id, EXCLUDED.inspected_on, EXCLUDED.score, EXCLUDED.process)
+        process      = EXCLUDED.process,
+        result       = EXCLUDED.result
+    WHERE (i.facility_id, i.inspected_on, i.score, i.process, i.result)
+          IS DISTINCT FROM (EXCLUDED.facility_id, EXCLUDED.inspected_on, EXCLUDED.score, EXCLUDED.process, EXCLUDED.result)
 """
 
 

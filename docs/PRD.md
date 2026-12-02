@@ -8,7 +8,7 @@ Austin Public Health publishes food establishment inspection scores (Socrata dat
 
 ## Goals
 
-1. Show every inspected establishment in Travis County on a map, colored by its latest score.
+1. Show every inspected establishment in Travis County and Williamson County on a map, colored by its latest score (Williamson since Phase 7).
 2. Show each establishment's inspection history and trend, including inspections older than the source's 3-year window.
 3. Surface establishments whose scores are declining.
 4. Serve as a portfolio piece demonstrating AWS, Terraform, Python, and CI/CD practice. Cost and operational simplicity matter as much as features.
@@ -16,7 +16,7 @@ Austin Public Health publishes food establishment inspection scores (Socrata dat
 ## Non-goals
 
 - Real-time data. The publisher updates bi-weekly; weekly ingest is enough.
-- Violation details (not in the source dataset).
+- Violation details (not in either source dataset).
 - Categorizing establishments (restaurant vs. school vs. hospital). The source has no category field.
 - User accounts, reviews, or any write path from the frontend.
 - HA/multi-AZ (a possible later addition).
@@ -43,7 +43,7 @@ Static JSON files, regenerated after every weekly load (since Phase 6, 2026-12).
 | Path | Returns |
 |---|---|
 | `GET /api/establishments` | GeoJSON FeatureCollection; one Point feature per establishment with coordinates. Properties: `facility_id, name, address, zip5, latest_score, latest_band, trend, score_delta`. |
-| `GET /api/establishments/{facility_id}` | All metrics, plus `history` (`id, inspected_on, score, band, process`, newest first). 404 if unknown. |
+| `GET /api/establishments/{facility_id}` | All metrics, `source` (`austin` or `wcchd`), plus `history` (`id, inspected_on, score, band, process, result`, newest first; `result` is WCCHD's `pass`/`fail`/`ihh`, null for Austin). IDs are text: Austin's numbers (`12186587`), WCCHD's `wc-` + permit id (`wc-2025-1124-FFE`). 404 if unknown. |
 | `GET /api/stats/decliners` | `{min_drop, window_days, decliners: [...]}`: every decliner as of the publish, worst drop first. The browser drops any that have since aged out of the window, filters by ZIP, and shows the top 50. |
 
 Anything relative to today (days since the last inspection) is computed in the browser, because a file can be up to a week old. Responses are compressed by CloudFront; browsers cache them for 5 minutes, CloudFront for a day (each publish invalidates `/api/*`).
@@ -161,5 +161,5 @@ Add Round Rock, Georgetown, Cedar Park, Leander, Hutto, Taylor and unincorporate
 ## Open questions
 
 - Phase 7: how often WCCHD refreshes its ZIP, and whether its terms allow reuse (owner to ask WCCHD).
-- Phase 7: Amazon Location Service terms for *storing* geocode results (the `Storage` intended use) and their price. Check before building the fallback.
+- Phase 7: Amazon Location's per-request price for `IntendedUse=Storage` wasn't confirmed from AWS's pages; at ~400 one-time lookups plus a handful a week it's small either way. Check the first month's bill. (Resolved: `Storage` permits keeping results indefinitely; `SingleUse` results may not be cached.)
 - (Resolved: database setup uses an RDS-managed master secret that the invoker passes to an in-VPC migrate Lambda. See CLAUDE.md, "Database access in AWS".)

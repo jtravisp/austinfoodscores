@@ -5,8 +5,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from afs import pipeline, snapshot
 from afs.pipeline import LoadError, load_snapshot, too_many_rejects
-from factories import WATERMARK, envelope, row
+from factories import WATERMARK, envelope, row, wc_business, wc_envelope, wc_inspection, wc_zip
 
 
 def count(conn, table: str) -> int:
@@ -60,7 +61,7 @@ def test_corrected_score_is_updated(conn):
     result = load_snapshot(conn, envelope([row(1, score=88)], watermark=WATERMARK + timedelta(days=14)), "test")
 
     assert result.rows_upserted == 1
-    assert conn.execute("SELECT score, band FROM inspections WHERE id = 1").fetchone() == (88, "yellow")
+    assert conn.execute("SELECT score, band FROM inspections WHERE id = '1'").fetchone() == (88, "yellow")
 
 
 def test_history_is_kept_when_rows_leave_the_source(conn):
@@ -79,7 +80,7 @@ def test_establishment_seen_window_and_coords(conn):
     load_snapshot(conn, envelope([no_coords], watermark=WATERMARK + timedelta(days=14), fetched=later), "test")
 
     lat, first_seen, last_seen = conn.execute(
-        "SELECT lat, first_seen, last_seen FROM establishments WHERE facility_id = 100"
+        "SELECT lat, first_seen, last_seen FROM establishments WHERE facility_id = '100'"
     ).fetchone()
     assert lat == pytest.approx(30.27)  # not wiped by the coord-less row
     assert (first_seen, last_seen) == (date(2026, 9, 1), date(2026, 10, 8))
@@ -121,9 +122,87 @@ def test_too_many_rejects(rejected, total, expected):
     assert too_many_rejects(rejected, total) is expected
 
 
+# --- WCCHD (Williamson County) alongside Austin ---------------------------------------
+
+GEO = {"RR-1": {"lat": 30.51, "lon": -97.68, "zip5": "78664", "by": "census"}}
+
+
+def test_wcchd_loads_next_to_austin(conn):
+    load_snapshot(conn, envelope([row(1)]), "austin")
+    result = load_snapshot(conn, wc_envelope(
+        [wc_inspection(day="20260101", score="95"), wc_inspection(day="20260601", score="66", result="Fail")],
+        [wc_business()], GEO,
+    ), "wcchd")
+
+    assert result.status == "succeeded" and result.rows_upserted == 2
+    assert conn.execute("SELECT facility_id, source FROM establishments ORDER BY 1").fetchall() == [
+        ("100", "austin"), ("wc-RR-1", "wcchd"),
+    ]
+    m = metrics(conn, "wc-RR-1")
+    assert (m["source"], m["latest_score"], m["latest_band"], m["score_delta"]) == ("wcchd", 66, "red", -29)
+    assert conn.execute("SELECT result FROM inspections WHERE facility_id = 'wc-RR-1' ORDER BY inspected_on")\
+        .fetchall() == [("pass",), ("fail",)]
+
+
+def test_wcchd_same_file_twice_is_skipped(conn):
+    env = wc_envelope([wc_inspection()], [wc_business()], GEO)
+    load_snapshot(conn, env, "wcchd")
+    assert load_snapshot(conn, env, "wcchd").status == "skipped"
+
+
+def test_same_watermark_from_both_sources_is_not_confused(conn):
+    """Skipping is per (watermark, query); the sources have different queries."""
+    load_snapshot(conn, envelope([row(1)]), "austin")
+    assert load_snapshot(conn, wc_envelope([wc_inspection()], [wc_business()]), "wcchd").status == "succeeded"
+
+
+def test_wcchd_lost_geocode_keeps_known_point_and_zip(conn):
+    load_snapshot(conn, wc_envelope([wc_inspection()], [wc_business()], GEO), "wcchd")
+    load_snapshot(conn, wc_envelope([wc_inspection()], [wc_business()], {}, watermark=WATERMARK + timedelta(days=7)),
+                  "wcchd")
+    assert conn.execute("SELECT lat, zip5 FROM establishments").fetchone() == (pytest.approx(30.51), "78664")
+
+
+def test_wcchd_orphans_up_to_three_percent_are_tolerated(conn):
+    rows = [wc_inspection(day=f"2026{m:02d}{d:02d}") for m in range(1, 11) for d in range(1, 11)]  # 100 rows
+    orphans = [wc_inspection("GONE-1"), wc_inspection("GONE-2")]
+    result = load_snapshot(conn, wc_envelope(rows + orphans, [wc_business()]), "wcchd")
+    assert result.status == "succeeded" and result.rows_rejected == 2
+
+    with pytest.raises(LoadError, match="limit 3%"):
+        load_snapshot(conn, wc_envelope(rows[:10] + orphans, [wc_business()], watermark=WATERMARK + timedelta(days=7)),
+                      "wcchd")
+
+
+def test_unknown_dataset_fails(conn):
+    env = envelope([row(1)])
+    env["dataset"] = "mystery"
+    with pytest.raises(LoadError, match="unknown dataset"):
+        load_snapshot(conn, env, "test")
+
+
+def test_fetch_wcchd_snapshot_round_trips_through_load(conn):
+    """Download -> parse -> geocode -> envelope -> encode/decode -> load, with fakes for the network."""
+    data = wc_zip([wc_business()], [wc_inspection()])
+    modified = datetime(2026, 11, 23, 21, 0, 31, tzinfo=UTC)
+    answer = '"0","x","Match","Exact","201 E MAIN ST, ROUND ROCK, TX, 78664","-97.678,30.508","1","L"'
+    cache = {}
+
+    key, blob, env = pipeline.fetch_wcchd_snapshot(
+        cache, now=datetime(2026, 12, 2, 13, 0, tzinfo=UTC),
+        download=lambda: (data, modified), post=lambda url, body, ct: answer,
+    )
+
+    assert key == "raw/2026-12-02/wcchd-130000Z.json.gz"
+    assert env["watermark"] == modified.isoformat() and env["geocodes"]["RR-1"]["zip5"] == "78664"
+    assert len(cache) == 1
+    assert load_snapshot(conn, snapshot.decode(blob), key).status == "succeeded"
+    assert conn.execute("SELECT zip5, lat FROM establishments").fetchone() == ("78664", pytest.approx(30.508))
+
+
 # --- metrics view -------------------------------------------------------------------
 
-def metrics(conn, facility_id: int = 100) -> dict:
+def metrics(conn, facility_id: str = "100") -> dict:
     cur = conn.execute("SELECT * FROM establishment_metrics WHERE facility_id = %s", (facility_id,))
     return dict(zip([c.name for c in cur.description], cur.fetchone()))
 

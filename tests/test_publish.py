@@ -47,7 +47,7 @@ def test_files_match_live_routes(seeded):
 
 def test_files_are_json(seeded):
     files = {f.key: json.loads(f.body) for f in publish.build(seeded)}
-    assert [d["facility_id"] for d in files["api/stats/decliners"]["decliners"]] == [100]
+    assert [d["facility_id"] for d in files["api/stats/decliners"]["decliners"]] == ["100"]
     assert len(files["api/establishments/100"]["history"]) == 2
 
 

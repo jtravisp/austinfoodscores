@@ -86,7 +86,18 @@ body { display: flex; flex-direction: column; background: var(--bg); }
 .score-badge.none { background: var(--none); font-size: 1rem; padding: 0.45rem 0.6rem; }
 .delta.down { color: var(--red); font-weight: 600; }
 .delta.up { color: var(--green); font-weight: 600; }
+.closure {
+  background: var(--red); color: #fff; font-weight: 700; font-size: 0.8rem;
+  border-radius: 4px; padding: 0.15rem 0.45rem; text-transform: uppercase; letter-spacing: 0.02em;
+}
+.agency { color: var(--muted); font-size: 0.85rem; margin: 0.4rem 0 0; }
 .trend { color: var(--muted); }
+
+/* WCCHD's per-inspection result, next to the type in the history table. */
+.result { margin-left: 0.4rem; font-size: 0.75rem; font-weight: 600; padding: 0 0.3rem; border-radius: 3px; }
+.result.pass { color: var(--muted); }
+.result.fail { color: var(--red); }
+.result.ihh { background: var(--red); color: #fff; }
 
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 0.2rem 1rem; margin: 0.75rem 0 0; font-size: 0.9rem; }
 .facts dt { color: var(--muted); }

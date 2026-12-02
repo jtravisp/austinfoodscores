@@ -36,6 +36,43 @@ def test_s3_objects_direct_invocation():
     assert s3_objects(event) == [("b", "raw/2026-12-02/ecmv-9xxi-130102Z.json.gz")]
 
 
+def test_fetch_wcchd_reads_cache_and_writes_snapshot_and_cache(monkeypatch):
+    """First run: no cache yet (NoSuchKey) -> empty cache; both objects written."""
+    import json
+
+    from afs.handlers import fetch_wcchd
+
+    class NoSuchKey(Exception):
+        pass
+
+    class S3:
+        exceptions = type("E", (), {"NoSuchKey": NoSuchKey})
+        def __init__(self):
+            self.puts = {}
+        def get_object(self, **kwargs):
+            raise NoSuchKey()
+        def put_object(self, **kwargs):
+            self.puts[kwargs["Key"]] = kwargs
+
+    s3 = S3()
+    monkeypatch.setattr(fetch_wcchd, "s3", s3)
+    monkeypatch.setenv("RAW_BUCKET", "raw-bucket")
+
+    def fake_fetch(cache, location_client):
+        assert cache == {} and location_client is fetch_wcchd.places
+        cache["1 MAIN ST|TAYLOR"] = {"lat": 30.57}
+        return "raw/2026-12-02/wcchd-130000Z.json.gz", b"gz", {
+            "row_count": 3, "watermark": "w", "geocode_stats": {"looked_up": 1},
+        }
+
+    monkeypatch.setattr(fetch_wcchd.pipeline, "fetch_wcchd_snapshot", fake_fetch)
+    result = fetch_wcchd.handler({}, None)
+
+    assert result["key"] == "raw/2026-12-02/wcchd-130000Z.json.gz" and result["bucket"] == "raw-bucket"
+    assert json.loads(s3.puts[fetch_wcchd.CACHE_KEY]["Body"]) == {"1 MAIN ST|TAYLOR": {"lat": 30.57}}
+    assert s3.puts["raw/2026-12-02/wcchd-130000Z.json.gz"]["Body"] == b"gz"
+
+
 class FakeS3:
     def __init__(self):
         self.puts = []
